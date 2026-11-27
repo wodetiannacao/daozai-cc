@@ -1,0 +1,40 @@
+# 开发结构与接口边界
+
+| 模块 | 职责 |
+|---|---|
+| `crates/core/src/config.rs` | TOML、默认值、配置校验、热键、路径规则 |
+| `crates/core/src/model.rs` | 应用/窗口数据、AUMID/EXE 聚合后的 MRU 排序 |
+| `crates/core/src/layout.rs` | DIP/像素换算、尾巴折叠、工作区约束、通知排布 |
+| `crates/core/src/notifications.rs` | 基线、去重、更新、移除、队列和计时 |
+| `crates/app/src/platform/desktop.rs` | 岛发现、WinEvent、可见性、窗口枚举和前台切换 |
+| `crates/app/src/platform/system.rs` | 系统控制工作线程、硬件/媒体/网络状态 |
+| `crates/app/src/platform/icons.rs` | 异步 Shell/窗口图标、透明位图、WIC 流解码 |
+| `crates/app/src/platform/notification.rs` | 监听工作线程、UI 授权、测试通知、严格 toast 识别/资格 |
+| `crates/app/src/platform/graphics.rs` | DirectComposition 交换链、Direct2D/DirectWrite、DWM 回退 |
+| `crates/app/src/platform/settings.rs` | 原生设置控件、滚动和 DPI 布局 |
+| `crates/app/src/platform/ui.rs` | 消息循环、窗口生命周期、绘制/命中、状态协调 |
+| `crates/app/src/platform/store.rs` | 用户目录、原子配置写入、限量日志 |
+| `packaging/`、`.github/workflows/` | manifest、资源、MSIX、签名和构建产物 |
+
+主界面线程为 STA，后台系统控制、图标和通知线程为 MTA。消息通道有界，后台只返回普通 Rust 数据；主线程不等待 WMI/DDC、媒体和通知异步结果。通知授权和 Radio 授权在 UI 线程发起，用完成回调返回普通数据。
+
+WndProc 不借用 Controller。原生控件同步发送的 WM_COMMAND、WM_CLOSE、DPI/大小/滚动/锁屏消息转为队列事件，在外层循环处理，避免 SetWindowPos、控件和模态系统界面的同步消息造成 Rust 可变借用重入。DPI 建议矩形在原消息有效期内复制/应用，不把临时 RECT 指针传到下一轮。
+
+窗口事件回调只向消息窗口投递句柄和事件类型，岛跟随在主线程执行；应用扫描合并刷新，并辅以低频校验。附属入口由单个窗口绘制，跟随时小点和图标不会分别移动。只读取岛和应用窗口；SetWindowPos 只用于自己的 Surface、设置和控件。
+
+系统控制每次按需刷新，面板关闭后不持续查询亮度和媒体。滑块请求合并并限频；显示器切换后重新发送监视器目标。内屏 WMI 按设备实例名匹配，不用第一个亮度实例冒充当前显示器。外屏物理监视器句柄在作用域结束销毁。
+
+自动抑制的运行条件为：用户启用通知和抑制、当前系统指纹资格匹配、监听健康、当前有可显示卡片、最近读取到新通知，且目标通过完整识别。测试阶段只临时放行本次唯一测试的识别路径，期限 20 秒。使用 ShowWindowAsync 后下一轮验证可见性，不能把“已排队”当成“已隐藏”。没有移动、cloaking 或系统通知记录删除。
+
+正常退出卸载钩子、释放热键、销毁自己的窗口，尝试恢复最近仍确认有效的横幅。强杀没有正常清理保证。后续可在有实机证据时增加特定 OS/Shell 版本规则；不允许通过模糊标题、仅尺寸或仅象限匹配扩大抑制范围。
+
+Linux 核心测试不链接 Windows API；Windows-target 检查真实编译平台模块，非 Windows 入口只显示不支持运行提示，不替代 Windows 实现。EXE 资源嵌入需显式 `embed-manifest` 功能并在 Windows 构建；类型检查不依赖 SDK/链接器。
+
+已核对的官方接口说明：
+
+- [Notification listener](https://learn.microsoft.com/en-us/windows/apps/design/shell/tiles-and-notifications/notification-listener)：授权须在 UI 线程发起、需检查权限、支持变更事件和读取，不是 toast 弹出前拦截接口。
+- [uap3:Capability](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-uap3-capability)：`userNotificationListener`。
+- [uap7:Capability](https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-uap7-capability)：`globalMediaControl`；不误放到 restricted capability 命名空间。
+- [GlobalSystemMediaTransportControlsSessionManager](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmanager)：仅控制发布给系统的媒体会话。
+
+<!-- 编号：1：新增；主要修改内容：记录模块、线程、消息、系统控制和抑制边界；修改目的：便于后续开发和实机问题定位。 -->

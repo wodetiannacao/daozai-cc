@@ -1,0 +1,6 @@
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# 编号：1：新增
+# 主要修改内容：Windows 目标静态链接 C 运行库。
+# 修改目的：MSIX 不额外依赖机器上预装 Visual C++ Redistributable，系统 DLL 仍由 Windows 提供。

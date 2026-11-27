@@ -1,0 +1,232 @@
+use crate::config::NotificationPosition;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+impl Rect {
+    pub fn right(self) -> i32 {
+        self.x + self.w
+    }
+    pub fn bottom(self) -> i32 {
+        self.y + self.h
+    }
+    pub fn intersects(self, other: Self) -> bool {
+        self.w > 0
+            && self.h > 0
+            && self.x < other.right()
+            && self.right() > other.x
+            && self.y < other.bottom()
+            && self.bottom() > other.y
+    }
+}
+pub fn px(dip: f32, dpi: u32) -> i32 {
+    (dip * dpi.max(96) as f32 / 96.).round() as i32
+}
+pub fn clamp_to_work(mut r: Rect, work: Rect) -> Rect {
+    r.w = r.w.min(work.w).max(0);
+    r.h = r.h.min(work.h).max(0);
+    r.x = r.x.clamp(work.x, (work.right() - r.w).max(work.x));
+    r.y = r.y.clamp(work.y, (work.bottom() - r.h).max(work.y));
+    r
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TailLayout {
+    pub rect: Rect,
+    pub visible: usize,
+    pub overflow: usize,
+}
+/// 先保留 30 DIP 圆点与必要的 +N；只减少图标，不移动岛或跨过屏幕边缘。
+pub fn tail(
+    island: Rect,
+    work: Rect,
+    dpi: u32,
+    requested: usize,
+    total: usize,
+    offset: (i32, i32),
+) -> Option<TailLayout> {
+    let unit = |n| px(n, dpi);
+    let x = island.right() + unit(3.) + unit(offset.0 as f32);
+    let h = unit(40.);
+    let y = island.y + (island.h - h) / 2 + unit(offset.1 as f32);
+    if x < work.x || x + unit(30.) > work.right() || y + h <= work.y || y >= work.bottom() {
+        return None;
+    }
+    let available = work.right() - x;
+    let mut visible = requested.min(total);
+    loop {
+        let overflow = total.saturating_sub(visible);
+        let width = unit(30.)
+            + if total > 0 {
+                unit(12.) + (visible + usize::from(overflow > 0)) as i32 * unit(36.)
+            } else {
+                0
+            };
+        if width <= available {
+            return Some(TailLayout {
+                rect: Rect {
+                    x,
+                    y: y.clamp(work.y, (work.bottom() - h).max(work.y)),
+                    w: width,
+                    h,
+                },
+                visible,
+                overflow,
+            });
+        }
+        if visible == 0 {
+            return Some(TailLayout {
+                rect: Rect {
+                    x,
+                    y,
+                    w: unit(30.),
+                    h,
+                },
+                visible: 0,
+                overflow: 0,
+            });
+        }
+        visible -= 1;
+    }
+}
+
+pub fn notifications(
+    work: Rect,
+    island: Option<Rect>,
+    panel: Option<Rect>,
+    dpi: u32,
+    position: NotificationPosition,
+    count: usize,
+) -> Vec<Rect> {
+    let margin = px(16., dpi);
+    let gap = px(8., dpi);
+    let w = px(334., dpi).min((work.w - 2 * margin).max(1));
+    let h = px(100., dpi);
+    let center = position == NotificationPosition::BelowIsland && island.is_some();
+    let x = if center {
+        let i = island.unwrap();
+        i.x + (i.w - w) / 2
+    } else {
+        work.right() - margin - w
+    };
+    let mut y = if center {
+        island.unwrap().bottom() + gap
+    } else {
+        work.y + margin
+    };
+    if center && let Some(p) = panel {
+        y = y.max(p.bottom() + gap);
+    }
+    let capacity = ((work.h - 2 * margin + gap) / (h + gap)).max(0) as usize;
+    (0..count.min(capacity))
+        .map(|index| {
+            let top = if position == NotificationPosition::BottomRight {
+                work.bottom() - margin - h - index as i32 * (h + gap)
+            } else {
+                y + index as i32 * (h + gap)
+            };
+            Rect { x, y: top, w, h }
+        })
+        .take_while(|r| r.y >= work.y && r.bottom() <= work.bottom())
+        .map(|r| clamp_to_work(r, work))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn narrow_monitor_folds_icons_without_moving_island() {
+        let work = Rect {
+            x: -1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let island = Rect {
+            x: -500,
+            y: 0,
+            w: 410,
+            h: 42,
+        };
+        let r = tail(island, work, 96, 3, 8, (0, 0)).unwrap();
+        assert!(r.rect.right() <= 0);
+        assert!(r.visible < 3);
+        assert_eq!(r.visible + r.overflow, 8);
+        assert_eq!(
+            tail(
+                Rect {
+                    x: -20,
+                    w: 20,
+                    ..island
+                },
+                work,
+                96,
+                3,
+                8,
+                (0, 0)
+            ),
+            None
+        );
+    }
+    #[test]
+    fn bottom_notifications_respect_work_area_and_dpi() {
+        let work = Rect {
+            x: 100,
+            y: 0,
+            w: 1920,
+            h: 1000,
+        };
+        let cards = notifications(work, None, None, 144, NotificationPosition::BottomRight, 3);
+        assert_eq!(cards[0].bottom(), 976);
+        assert!(
+            cards
+                .iter()
+                .all(|r| r.x >= work.x && r.right() <= work.right() && r.bottom() <= work.bottom())
+        );
+    }
+    #[test]
+    fn below_island_avoids_panel_and_missing_anchor_falls_back() {
+        let work = Rect {
+            x: 0,
+            y: 0,
+            w: 1560,
+            h: 1040,
+        };
+        let island = Rect {
+            x: 575,
+            y: 0,
+            w: 410,
+            h: 42,
+        };
+        let panel = Rect {
+            x: 700,
+            y: 56,
+            w: 372,
+            h: 478,
+        };
+        assert!(
+            notifications(
+                work,
+                Some(island),
+                Some(panel),
+                96,
+                NotificationPosition::BelowIsland,
+                1
+            )[0]
+            .y >= panel.bottom()
+        );
+        assert_eq!(
+            notifications(work, None, None, 96, NotificationPosition::BelowIsland, 1),
+            notifications(work, None, None, 96, NotificationPosition::TopRight, 1)
+        );
+    }
+}
+
+// 编号：1：新增
+// 主要修改内容：实现 DIP 布局、空间不足折叠及三种通知排布。
+// 修改目的：让多屏负坐标、缩放和任务栏工作区边界可在 Linux 验证。

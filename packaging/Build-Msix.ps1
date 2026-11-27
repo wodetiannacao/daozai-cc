@@ -1,0 +1,92 @@
+[CmdletBinding()]
+param(
+    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version = '0.1.0.0',
+    [string]$Publisher = 'CN=DaozaiCC Development',
+    [switch]$SignTest,
+    [string]$CertificatePath,
+    [string]$CertificatePassword
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$RepoRoot = Split-Path $PSScriptRoot -Parent
+$OutputRoot = Join-Path $RepoRoot 'dist'
+New-Item -ItemType Directory -Force $OutputRoot | Out-Null
+$SdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+$SdkBin = Get-ChildItem $SdkRoot -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'x64\makeappx.exe') } |
+    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+if (-not $SdkBin) { throw '需要 Windows 10/11 SDK（rc.exe、MakeAppx.exe、SignTool.exe）' }
+$ToolDirectory = Join-Path $SdkBin.FullName 'x64'
+$env:PATH = "$ToolDirectory;$env:PATH"
+
+Push-Location $RepoRoot
+try {
+    cargo build --locked --release --target x86_64-pc-windows-msvc -p daozai-cc --features embed-manifest
+    if ($LASTEXITCODE -ne 0) { throw 'Cargo 构建失败' }
+    # 每次独立暂存，避免将旧版本或用户文件打进安装包；仅清理此脚本创建的目录。
+    $Stage = Join-Path $OutputRoot ('stage-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory $Stage | Out-Null
+    try {
+        Copy-Item (Join-Path $RepoRoot 'target\x86_64-pc-windows-msvc\release\daozai-cc.exe') (Join-Path $Stage 'daozai-cc.exe')
+        Copy-Item (Join-Path $RepoRoot 'assets\msix') (Join-Path $Stage 'Assets') -Recurse
+        Copy-Item (Join-Path $RepoRoot 'LICENSE') $Stage
+        Copy-Item (Join-Path $RepoRoot 'third_party') $Stage -Recurse
+        $MetadataJson = & cargo metadata --locked --format-version 1
+        if ($LASTEXITCODE -ne 0) { throw '无法读取依赖清单' }
+        $Metadata = $MetadataJson | ConvertFrom-Json
+        $Notices = [System.Collections.Generic.List[string]]::new()
+        foreach ($Crate in $Metadata.packages | Where-Object { $_.source }) {
+            $Notices.Add(($Crate.name + ' ' + $Crate.version + ' | ' + $Crate.license + ' | ' + $Crate.source))
+            $CrateRoot = Split-Path $Crate.manifest_path -Parent
+            $LicenseFiles = @(Get-ChildItem -LiteralPath $CrateRoot -File | Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|COPYRIGHT|NOTICE)' })
+            if ($LicenseFiles.Count -eq 0) { throw ('缺少可分发依赖许可：' + $Crate.name) }
+            $LicenseDirectory = Join-Path $Stage ('third_party\cargo\' + $Crate.name + '-' + $Crate.version)
+            New-Item -ItemType Directory -Force $LicenseDirectory | Out-Null
+            $LicenseFiles | Copy-Item -Destination $LicenseDirectory
+        }
+        $Notices | Out-File (Join-Path $Stage 'third_party\THIRD-PARTY-NOTICES.txt') -Encoding utf8
+        Copy-Item (Join-Path $RepoRoot 'docs\WINDOWS-ACCEPTANCE.md') $Stage
+        [xml]$Manifest = Get-Content (Join-Path $PSScriptRoot 'AppxManifest.xml') -Raw
+        $Manifest.Package.Identity.Version = $Version
+        $Manifest.Package.Identity.Publisher = $Publisher
+        $Manifest.Save((Join-Path $Stage 'AppxManifest.xml'))
+        $Msix = Join-Path $OutputRoot "DaozaiCC_${Version}_x64.msix"
+        & (Join-Path $ToolDirectory 'makeappx.exe') pack /d $Stage /p $Msix /o
+        if ($LASTEXITCODE -ne 0) { throw 'MakeAppx 打包/清单验证失败' }
+        $GeneratedCert = $null
+        try {
+            if ($SignTest) {
+                if ($CertificatePath) { throw '-SignTest 与 -CertificatePath 不能同时使用' }
+                $GeneratedCert = New-SelfSignedCertificate -Type Custom -Subject $Publisher -KeyUsage DigitalSignature `
+                    -KeyAlgorithm RSA -KeyLength 2048 -FriendlyName 'DaozaiCC development signing' `
+                    -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddMonths(6) `
+                    -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}')
+                Export-Certificate -Cert $GeneratedCert -FilePath (Join-Path $OutputRoot 'DaozaiCC-Development.cer') | Out-Null
+                & (Join-Path $ToolDirectory 'signtool.exe') sign /fd SHA256 /sha1 $GeneratedCert.Thumbprint $Msix
+                if ($LASTEXITCODE -ne 0) { throw '测试签名失败' }
+            } elseif ($CertificatePath) {
+                $SigningArgs = @('sign', '/fd', 'SHA256', '/f', $CertificatePath)
+                if ($CertificatePassword) { $SigningArgs += @('/p', $CertificatePassword) }
+                & (Join-Path $ToolDirectory 'signtool.exe') @SigningArgs $Msix
+                if ($LASTEXITCODE -ne 0) { throw '证书签名失败：Publisher 必须匹配证书 Subject' }
+            }
+            if ($SignTest -or $CertificatePath) {
+                # /pa 的信任检查在用户安装测试证书后执行；CI 此处先确认签名确实存在。
+                $Signature = Get-AuthenticodeSignature $Msix
+                if (-not $Signature.SignerCertificate) { throw '安装包缺少签名证书' }
+            }
+        } finally {
+            if ($GeneratedCert) { Remove-Item -LiteralPath ('Cert:\CurrentUser\My\' + $GeneratedCert.Thumbprint) }
+        }
+        Copy-Item (Join-Path $RepoRoot 'target\x86_64-pc-windows-msvc\release\daozai-cc.exe') (Join-Path $OutputRoot 'daozai-cc.exe') -Force
+        Copy-Item (Join-Path $Stage 'third_party') (Join-Path $OutputRoot 'licenses') -Recurse -Force
+        Get-FileHash -Algorithm SHA256 $Msix | Format-List | Out-File (Join-Path $OutputRoot 'SHA256.txt') -Encoding utf8
+        Write-Host "产物：$Msix"
+        if (-not $SignTest -and -not $CertificatePath) { Write-Host '当前 MSIX 未签名，签名后才能正常安装。' }
+    } finally {
+        if ($Stage -and (Split-Path $Stage -Parent) -eq $OutputRoot -and (Split-Path $Stage -Leaf).StartsWith('stage-')) { Remove-Item -LiteralPath $Stage -Recurse -Force }
+    }
+} finally { Pop-Location }
+
+# 编号：1：新增
+# 主要修改内容：构建带资源 EXE、验证/打包 MSIX、可选测试或用户证书签名、输出校验值。
+# 修改目的：让 Windows 本机和 CI 生成可安装产物；不自动安装证书、不发布、不改变远程设置。

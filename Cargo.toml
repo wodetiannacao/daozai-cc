@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/core", "crates/app"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/wodetiannacao/daozai-cc"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+# 编号：1：新增
+# 主要修改内容：建立共享版本、依赖及发布配置。
+# 修改目的：统一核心逻辑、Windows 程序和可重复构建。

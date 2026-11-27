@@ -1,0 +1,15 @@
+[package]
+name = "daozai-cc-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+
+# 编号：1：新增
+# 主要修改内容：建立无 Windows 依赖的核心 crate。
+# 修改目的：在 Linux 验证配置、排序、布局和通知状态。

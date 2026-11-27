@@ -1,0 +1,167 @@
+use std::collections::{HashMap, VecDeque};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub id: u32,
+    pub app_id: String,
+    pub app_name: String,
+    pub created: i64,
+    pub title: String,
+    pub body: String,
+}
+impl Notice {
+    pub fn key(&self) -> (String, u32, i64) {
+        (self.app_id.clone(), self.id, self.created)
+    }
+}
+#[derive(Debug, Clone)]
+pub struct Banner {
+    pub notice: Notice,
+    pub remaining_ms: u64,
+}
+#[derive(Default)]
+pub struct NotificationQueue {
+    known: HashMap<(String, u32, i64), Notice>,
+    initialized: bool,
+    pub pending: VecDeque<Notice>,
+    pub visible: Vec<Banner>,
+    clock_ms: u64,
+    queued_at: HashMap<(String, u32, i64), u64>,
+}
+impl NotificationQueue {
+    /// 第一次快照仅建立基线；不重放历史，不因本地卡片消失删除系统通知。
+    pub fn snapshot(&mut self, notices: Vec<Notice>) {
+        let fresh: HashMap<_, _> = notices.into_iter().map(|n| (n.key(), n)).collect();
+        if self.initialized {
+            let mut added: Vec<_> = fresh
+                .iter()
+                .filter(|(key, _)| !self.known.contains_key(*key))
+                .map(|(_, n)| n.clone())
+                .collect();
+            added.sort_by_key(|n| n.created);
+            for notice in added {
+                self.queued_at.insert(notice.key(), self.clock_ms);
+                self.pending.push_back(notice);
+            }
+        }
+        self.pending.retain(|n| fresh.contains_key(&n.key()));
+        self.visible.retain(|b| fresh.contains_key(&b.notice.key()));
+        for banner in &mut self.visible {
+            if let Some(n) = fresh.get(&banner.notice.key()) {
+                banner.notice = n.clone();
+            }
+        }
+        self.known = fresh;
+        self.initialized = true;
+        while self.pending.len() > 64 {
+            self.pending.pop_front();
+        }
+        self.queued_at
+            .retain(|key, _| self.pending.iter().any(|n| &n.key() == key));
+    }
+    pub fn tick(
+        &mut self,
+        elapsed_ms: u64,
+        hovered: Option<usize>,
+        duration_ms: u64,
+        capacity: usize,
+    ) {
+        self.clock_ms = self.clock_ms.saturating_add(elapsed_ms);
+        // 突发积压或岛下无空间时最多等待 30 秒，避免几分钟前的消息仍标成“刚刚”。
+        self.pending.retain(|n| {
+            self.queued_at
+                .get(&n.key())
+                .is_some_and(|at| self.clock_ms.saturating_sub(*at) <= 30_000)
+        });
+        for (i, banner) in self.visible.iter_mut().enumerate() {
+            if hovered != Some(i) {
+                banner.remaining_ms = banner.remaining_ms.saturating_sub(elapsed_ms);
+            }
+        }
+        self.visible.retain(|b| b.remaining_ms > 0);
+        self.visible.truncate(capacity);
+        while self.visible.len() < capacity {
+            let Some(notice) = self.pending.pop_front() else {
+                break;
+            };
+            self.queued_at.remove(&notice.key());
+            self.visible.push(Banner {
+                notice,
+                remaining_ms: duration_ms,
+            });
+        }
+    }
+    pub fn dismiss(&mut self, index: usize) {
+        if index < self.visible.len() {
+            self.visible.remove(index);
+        }
+    }
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn n(id: u32) -> Notice {
+        Notice {
+            id,
+            app_id: "test".into(),
+            app_name: "测试".into(),
+            created: id as i64,
+            title: id.to_string(),
+            body: "内容".into(),
+        }
+    }
+    #[test]
+    fn baseline_dedup_update_dismiss_and_removal() {
+        let mut q = NotificationQueue::default();
+        q.snapshot(vec![n(1)]);
+        assert!(q.pending.is_empty());
+        q.snapshot(vec![n(1), n(2)]);
+        q.tick(0, None, 5000, 3);
+        assert_eq!(q.visible.len(), 1);
+        let mut changed = n(2);
+        changed.title = "更新".into();
+        q.snapshot(vec![n(1), changed]);
+        assert_eq!(q.visible[0].notice.title, "更新");
+        assert!(q.pending.is_empty());
+        q.dismiss(0);
+        q.snapshot(vec![n(1), n(2)]);
+        assert!(q.pending.is_empty());
+        q.snapshot(vec![n(3)]);
+        q.tick(0, None, 5000, 3);
+        q.snapshot(vec![]);
+        assert!(q.visible.is_empty());
+    }
+    #[test]
+    fn hover_pauses_and_backlog_is_bounded() {
+        let mut q = NotificationQueue::default();
+        q.snapshot(vec![]);
+        q.snapshot((1..100).map(n).collect());
+        assert_eq!(q.pending.len(), 64);
+        q.tick(0, None, 5000, 3);
+        q.tick(3000, Some(0), 5000, 3);
+        assert_eq!(q.visible[0].remaining_ms, 5000);
+        q.tick(3000, Some(0), 5000, 3);
+        assert_eq!(q.visible[0].notice.id, 36);
+        assert!(q.visible.iter().skip(1).all(|b| b.remaining_ms == 5000));
+    }
+    #[test]
+    fn no_space_does_not_replay_stale_backlog() {
+        let mut q = NotificationQueue::default();
+        q.snapshot(vec![]);
+        q.snapshot(vec![n(1)]);
+        q.tick(31_000, None, 5000, 0);
+        q.tick(0, None, 5000, 3);
+        assert!(q.visible.is_empty());
+        assert!(q.pending.is_empty());
+        q.snapshot(vec![n(1)]);
+        assert!(q.pending.is_empty());
+    }
+}
+
+// 编号：1：新增
+// 主要修改内容：实现通知基线、去重、更新、移除、有界队列和悬停计时。
+// 修改目的：防止历史重放、无限积压及本地关闭误删系统通知。

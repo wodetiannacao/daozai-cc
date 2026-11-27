@@ -1,0 +1,459 @@
+use super::util::*;
+use daozai_cc_core::config::{Config, NotificationPosition};
+use std::collections::HashMap;
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        UI::{Controls::*, HiDpi::*, WindowsAndMessaging::*},
+    },
+    core::*,
+};
+
+pub const SAVE: u16 = 201;
+pub const NOTIFICATION_ACCESS: u16 = 202;
+pub const RADIO_ACCESS: u16 = 203;
+pub const PROBE: u16 = 204;
+pub const QUALIFY: u16 = 205;
+pub const OPEN_CONFIG: u16 = 206;
+pub const QUIT: u16 = 207;
+pub const RELOAD: u16 = 208;
+pub const TEST: u16 = 209;
+pub const CANDIDATE: u16 = 112;
+const COUNT: u16 = 100;
+const ENABLED: u16 = 101;
+const POSITION: u16 = 102;
+const DURATION: u16 = 103;
+const SUPPRESS: u16 = 104;
+const HOTKEY: u16 = 105;
+const CORNER: u16 = 106;
+const DWELL: u16 = 107;
+const TITLE: u16 = 108;
+const PROCESS: u16 = 109;
+const X: u16 = 110;
+const Y: u16 = 111;
+const MAX: u16 = 113;
+const STATUS: u16 = 300;
+unsafe fn send(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe { SendMessageW(window, message, Some(w), Some(l)) }
+}
+struct Control {
+    hwnd: HWND,
+    rect: (i32, i32, i32, i32),
+}
+pub struct Settings {
+    pub hwnd: HWND,
+    controls: HashMap<u16, Control>,
+    font: HFONT,
+    dpi: u32,
+    scroll: i32,
+    pub candidates: Vec<isize>,
+}
+impl Settings {
+    pub fn new(instance: HINSTANCE, config: &Config) -> Result<Self> {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_CONTROLPARENT,
+                w!("DaozaiCC.Settings"),
+                w!("岛仔控制中心 · 设置"),
+                WS_OVERLAPPEDWINDOW | WS_VSCROLL,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                680,
+                760,
+                None,
+                None,
+                Some(instance),
+                None,
+            )?;
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let mut result = Self {
+                hwnd,
+                controls: HashMap::new(),
+                font: HFONT::default(),
+                dpi,
+                scroll: 0,
+                candidates: Vec::new(),
+            };
+            result.label(400, "运行中图标个数（1～10）", 20, 16, 280, 22)?;
+            result.edit(COUNT, &config.apps.visible_count.to_string(), 20, 42, 120)?;
+            result.label(401, "通知位置", 320, 16, 260, 22)?;
+            result.combo(POSITION, 320, 42, 280)?;
+            for item in ["右上角", "岛下居中", "右下角"] {
+                send(
+                    result.control(POSITION),
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(wide(item).as_ptr() as isize),
+                );
+            }
+            result.label(402, "停留秒数（3～30）", 20, 80, 280, 22)?;
+            result.edit(
+                DURATION,
+                &config.notifications.duration_seconds.to_string(),
+                20,
+                106,
+                120,
+            )?;
+            result.label(403, "同时显示（1～5 张）", 320, 80, 280, 22)?;
+            result.edit(
+                MAX,
+                &config.notifications.max_visible.to_string(),
+                320,
+                106,
+                120,
+            )?;
+            result.check(ENABLED, "启用自定义系统通知", 20, 146, 280)?;
+            result.check(CORNER, "启用屏幕右上角热区", 320, 146, 280)?;
+            result.check(
+                SUPPRESS,
+                "隐藏原生 toast（需本机兼容验证；可能闪现）",
+                20,
+                180,
+                590,
+            )?;
+            result.button(NOTIFICATION_ACCESS, "通知读取授权", 20, 218, 140)?;
+            result.button(RADIO_ACCESS, "无线电授权", 170, 218, 140)?;
+            result.button(TEST, "发送测试通知", 320, 218, 140)?;
+            result.button(PROBE, "开始抑制测试", 20, 258, 140)?;
+            result.button(QUALIFY, "确认测试通过", 170, 258, 140)?;
+            result.button(OPEN_CONFIG, "打开 TOML", 320, 258, 140)?;
+            result.label(404, "全局热键（如 Win+Alt+C）", 20, 304, 280, 22)?;
+            result.edit(HOTKEY, &config.hotkey, 20, 330, 280)?;
+            result.label(405, "热区驻留毫秒（100～3000）", 320, 304, 280, 22)?;
+            result.edit(
+                DWELL,
+                &config.hot_corner.dwell_ms.to_string(),
+                320,
+                330,
+                280,
+            )?;
+            result.label(406, "岛仔窗口标题（精确匹配）", 20, 370, 280, 22)?;
+            result.edit(TITLE, &config.island.window_title, 20, 396, 280)?;
+            result.label(407, "进程路径或文件名提示（可留空）", 320, 370, 280, 22)?;
+            result.edit(PROCESS, &config.island.process_hint, 320, 396, 280)?;
+            result.label(408, "同名候选窗口（选择后更新进程提示）", 20, 436, 590, 22)?;
+            result.combo(CANDIDATE, 20, 462, 580)?;
+            result.label(409, "水平偏移 DIP", 20, 504, 170, 22)?;
+            result.edit(X, &config.island.offset_x.to_string(), 20, 530, 170)?;
+            result.label(410, "垂直偏移 DIP", 220, 504, 170, 22)?;
+            result.edit(Y, &config.island.offset_y.to_string(), 220, 530, 170)?;
+            result.label(STATUS, "正在读取系统状态…", 20, 572, 580, 70)?;
+            result.button(SAVE, "保存并应用", 20, 654, 140)?;
+            result.button(RELOAD, "重新载入配置", 170, 654, 140)?;
+            result.button(QUIT, "退出程序", 460, 654, 140)?;
+            result.populate(config, false);
+            let (work, _) = super::desktop::work_area(Some(hwnd));
+            let width = daozai_cc_core::layout::px(650., dpi).min(work.w);
+            let height = daozai_cc_core::layout::px(750., dpi).min(work.h);
+            SetWindowPos(
+                hwnd,
+                None,
+                work.x + (work.w - width) / 2,
+                work.y + (work.h - height) / 2,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+            result.layout(dpi)?;
+            Ok(result)
+        }
+    }
+    pub fn control(&self, id: u16) -> HWND {
+        self.controls.get(&id).map(|c| c.hwnd).unwrap_or_default()
+    }
+    unsafe fn add(
+        &mut self,
+        id: u16,
+        class: PCWSTR,
+        text: &str,
+        style: WINDOW_STYLE,
+        r: (i32, i32, i32, i32),
+    ) -> Result<()> {
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            PCWSTR(wide(text).as_ptr()),
+            WS_CHILD | WS_VISIBLE | style,
+            r.0,
+            r.1,
+            r.2,
+            r.3,
+            Some(self.hwnd),
+            Some(HMENU(id as usize as *mut _)),
+            None,
+            None,
+        )?;
+        self.controls.insert(id, Control { hwnd, rect: r });
+        Ok(())
+    }
+    unsafe fn label(&mut self, id: u16, text: &str, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
+        self.add(id, w!("STATIC"), text, WINDOW_STYLE(0), (x, y, w, h))
+    }
+    unsafe fn edit(&mut self, id: u16, text: &str, x: i32, y: i32, w: i32) -> Result<()> {
+        self.add(
+            id,
+            w!("EDIT"),
+            text,
+            WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            (x, y, w, 28),
+        )
+    }
+    unsafe fn combo(&mut self, id: u16, x: i32, y: i32, w: i32) -> Result<()> {
+        self.add(
+            id,
+            w!("COMBOBOX"),
+            "",
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            (x, y, w, 240),
+        )
+    }
+    unsafe fn check(&mut self, id: u16, text: &str, x: i32, y: i32, w: i32) -> Result<()> {
+        self.add(
+            id,
+            w!("BUTTON"),
+            text,
+            WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            (x, y, w, 28),
+        )
+    }
+    unsafe fn button(&mut self, id: u16, text: &str, x: i32, y: i32, w: i32) -> Result<()> {
+        self.add(
+            id,
+            w!("BUTTON"),
+            text,
+            WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            (x, y, w, 30),
+        )
+    }
+    fn checked(&self, id: u16) -> bool {
+        unsafe {
+            send(self.control(id), BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == BST_CHECKED.0 as isize
+        }
+    }
+    fn set_check(&self, id: u16, value: bool) {
+        unsafe {
+            send(
+                self.control(id),
+                BM_SETCHECK,
+                WPARAM(if value {
+                    BST_CHECKED.0 as usize
+                } else {
+                    BST_UNCHECKED.0 as usize
+                }),
+                LPARAM(0),
+            );
+        }
+    }
+    pub fn populate(&self, config: &Config, qualified: bool) {
+        unsafe {
+            for (id, text) in [
+                (COUNT, config.apps.visible_count.to_string()),
+                (DURATION, config.notifications.duration_seconds.to_string()),
+                (MAX, config.notifications.max_visible.to_string()),
+                (HOTKEY, config.hotkey.clone()),
+                (DWELL, config.hot_corner.dwell_ms.to_string()),
+                (TITLE, config.island.window_title.clone()),
+                (PROCESS, config.island.process_hint.clone()),
+                (X, config.island.offset_x.to_string()),
+                (Y, config.island.offset_y.to_string()),
+            ] {
+                let _ = SetWindowTextW(self.control(id), PCWSTR(wide(&text).as_ptr()));
+            }
+            self.set_check(ENABLED, config.notifications.enabled);
+            self.set_check(CORNER, config.hot_corner.enabled);
+            self.set_check(
+                SUPPRESS,
+                config.notifications.hide_native_toasts && qualified,
+            );
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
+                self.control(SUPPRESS),
+                qualified,
+            );
+            send(
+                self.control(POSITION),
+                CB_SETCURSEL,
+                WPARAM(match config.notifications.position {
+                    NotificationPosition::TopRight => 0,
+                    NotificationPosition::BelowIsland => 1,
+                    NotificationPosition::BottomRight => 2,
+                }),
+                LPARAM(0),
+            );
+        }
+    }
+    pub fn read(&self, base: &Config) -> std::result::Result<Config, String> {
+        let mut c = base.clone();
+        c.apps.visible_count = title(self.control(COUNT))
+            .parse()
+            .map_err(|_| "图标个数不是整数")?;
+        c.notifications.enabled = self.checked(ENABLED);
+        c.notifications.hide_native_toasts = self.checked(SUPPRESS);
+        c.notifications.duration_seconds = title(self.control(DURATION))
+            .parse()
+            .map_err(|_| "通知秒数不是整数")?;
+        c.notifications.max_visible = title(self.control(MAX))
+            .parse()
+            .map_err(|_| "并发通知数不是整数")?;
+        c.notifications.position =
+            match unsafe { send(self.control(POSITION), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 } {
+                1 => NotificationPosition::BelowIsland,
+                2 => NotificationPosition::BottomRight,
+                _ => NotificationPosition::TopRight,
+            };
+        c.hotkey = title(self.control(HOTKEY));
+        c.hot_corner.enabled = self.checked(CORNER);
+        c.hot_corner.dwell_ms = title(self.control(DWELL))
+            .parse()
+            .map_err(|_| "驻留毫秒不是整数")?;
+        c.island.window_title = title(self.control(TITLE));
+        c.island.process_hint = title(self.control(PROCESS));
+        c.island.offset_x = title(self.control(X))
+            .parse()
+            .map_err(|_| "水平偏移不是整数")?;
+        c.island.offset_y = title(self.control(Y))
+            .parse()
+            .map_err(|_| "垂直偏移不是整数")?;
+        c.validate()?;
+        Ok(c)
+    }
+    pub fn status(&self, text: &str) {
+        unsafe {
+            let _ = SetWindowTextW(self.control(STATUS), PCWSTR(wide(text).as_ptr()));
+        }
+    }
+    pub fn candidates(&mut self, windows: &[isize]) {
+        if self.candidates == windows {
+            return;
+        }
+        self.candidates = windows.to_vec();
+        unsafe {
+            send(
+                self.control(CANDIDATE),
+                CB_RESETCONTENT,
+                WPARAM(0),
+                LPARAM(0),
+            );
+            for raw in windows {
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd(*raw), Some(&mut pid));
+                let name = format!(
+                    "PID {pid} · {} · {}",
+                    class(hwnd(*raw)),
+                    process_path(pid).unwrap_or_default()
+                );
+                send(
+                    self.control(CANDIDATE),
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(wide(&name).as_ptr() as isize),
+                );
+            }
+        }
+    }
+    pub fn selected_candidate(&self) -> Option<isize> {
+        unsafe {
+            let selected = send(self.control(CANDIDATE), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+            let window = *self.candidates.get(usize::try_from(selected).ok()?)?;
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd(window), Some(&mut pid));
+            if let Some(path) = process_path(pid) {
+                let _ = SetWindowTextW(self.control(PROCESS), PCWSTR(wide(&path).as_ptr()));
+            }
+            Some(window)
+        }
+    }
+    pub fn layout(&mut self, dpi: u32) -> Result<()> {
+        unsafe {
+            self.dpi = dpi.max(96);
+            let scale = |v: i32| daozai_cc_core::layout::px(v as f32, self.dpi);
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(self.font.into());
+            }
+            self.font = CreateFontW(
+                -scale(14),
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                DEFAULT_PITCH.0 as u32,
+                w!("Microsoft YaHei UI"),
+            );
+            let mut client = RECT::default();
+            GetClientRect(self.hwnd, &mut client)?;
+            let max_scroll = (scale(710) - client.bottom).max(0);
+            self.scroll = self.scroll.clamp(0, max_scroll);
+            SetScrollInfo(
+                self.hwnd,
+                SB_VERT,
+                &SCROLLINFO {
+                    cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                    nMin: 0,
+                    nMax: scale(710),
+                    nPage: client.bottom.max(1) as u32,
+                    nPos: self.scroll,
+                    ..Default::default()
+                },
+                true,
+            );
+            for control in self.controls.values() {
+                let r = control.rect;
+                SetWindowPos(
+                    control.hwnd,
+                    None,
+                    scale(r.0),
+                    scale(r.1) - self.scroll,
+                    scale(r.2),
+                    scale(r.3),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )?;
+                send(
+                    control.hwnd,
+                    WM_SETFONT,
+                    WPARAM(self.font.0 as usize),
+                    LPARAM(1),
+                );
+            }
+            Ok(())
+        }
+    }
+    pub fn scroll(&mut self, command: u16, thumb: i32) -> Result<()> {
+        self.scroll = match SCROLLBAR_COMMAND(command as i32) {
+            SB_LINEUP => self.scroll - 24,
+            SB_LINEDOWN => self.scroll + 24,
+            SB_PAGEUP => self.scroll - 200,
+            SB_PAGEDOWN => self.scroll + 200,
+            SB_THUMBTRACK | SB_THUMBPOSITION => thumb,
+            _ => self.scroll,
+        };
+        self.layout(self.dpi)
+    }
+    pub fn show(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+    }
+}
+impl Drop for Settings {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(self.font.into());
+            }
+        }
+    }
+}
+
+// 编号：1：新增
+// 主要修改内容：实现中文原生设置、配置校验、权限/兼容测试入口、候选窗口选择及 DPI 滚动布局。
+// 修改目的：所有主要参数可持久化，不要求用户手动改源码；长页面在小屏仍可操作。

@@ -1,0 +1,6 @@
+1 24 "daozai-cc.manifest"
+101 ICON "../assets/app.ico"
+
+// 编号：1：新增
+// 主要修改内容：定义 EXE manifest 和自有图标资源。
+// 修改目的：提供原生进程声明和应用标识。
