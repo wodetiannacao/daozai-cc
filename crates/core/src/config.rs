@@ -53,6 +53,9 @@ pub struct Island {
     pub process_hint: String,
     pub offset_x: i32,
     pub offset_y: i32,
+    /// 启动时已经展开无法直接获取状态，以可配置的收起尺寸上限防止误学习。
+    pub compact_max_width: u32,
+    pub compact_max_height: u32,
 }
 
 impl Default for Config {
@@ -99,6 +102,8 @@ impl Default for Island {
             process_hint: String::new(),
             offset_x: 0,
             offset_y: 0,
+            compact_max_width: 600,
+            compact_max_height: 56,
         }
     }
 }
@@ -125,6 +130,11 @@ impl Config {
         }
         if self.island.offset_x.abs_diff(0) > 1000 || self.island.offset_y.abs_diff(0) > 1000 {
             return Err("锚点偏移须在 ±1000 DIP 以内".into());
+        }
+        if !(60..=2000).contains(&self.island.compact_max_width)
+            || !(24..=200).contains(&self.island.compact_max_height)
+        {
+            return Err("收起尺寸上限须为宽 60～2000、高 24～200 DIP".into());
         }
         Hotkey::parse(&self.hotkey)?;
         Ok(())
@@ -211,6 +221,14 @@ mod tests {
         assert!(Config::parse("[apps]\nvisible_count = 0").is_err());
         assert!(Config::parse("[notifications]\nduration_seconds = 1").is_err());
         assert!(Config::parse("unknown_setting = true").is_err());
+        assert!(Config::parse("[island]\ncompact_max_height = 0").is_err());
+        assert_eq!(
+            Config::parse("[island]\noffset_x = 3")
+                .unwrap()
+                .island
+                .compact_max_width,
+            600
+        );
     }
     #[test]
     fn hotkey_rejects_ambiguous_input() {
@@ -246,3 +264,8 @@ mod tests {
 // 编号：1：新增
 // 主要修改内容：定义 TOML 默认值、边界校验、热键解析和相对路径规则。
 // 修改目的：保证配置持久化可验证，防止错误配置触发越界或无效热键。
+
+// 编号：2：修改
+// 主要修改内容：增加岛收起尺寸宽高上限（默认 600×56 DIP）的兼容参数及校验。
+// 修改目的：允许不同岛仔版本/主题通过 TOML 调整，避免不可调的展开误判。
+// 完成后简述：旧配置自动使用默认值，现有设置保存保留新字段。

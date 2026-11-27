@@ -4,17 +4,19 @@ version = 4
 
 [[package]]
 name = "daozai-cc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "daozai-cc-core",
  "toml",
  "windows",
+ "windows-core",
  "windows-future",
+ "windows-numerics",
 ]
 
 [[package]]
 name = "daozai-cc-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "toml",

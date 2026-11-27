@@ -6,7 +6,7 @@ use super::{
 };
 use daozai_cc_core::{cache::Cache, config::Notifications, notifications::Notice, runtime::Signal};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -101,6 +101,7 @@ impl Feed {
             let mut previous = String::new();
             let mut last_snapshot = None;
             let mut logo_cache = Cache::new(32, 512 * 1024);
+            let mut previous_wanted = Vec::new();
             let mut epoch = worker_generation.load(Ordering::Acquire);
             let mut first = true;
             loop {
@@ -130,8 +131,16 @@ impl Feed {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
+                let wanted_changed = wanted != previous_wanted;
+                previous_wanted.clone_from(&wanted);
                 let mut logos_changed = false;
-                let fresh = read(&listener, &mut logo_cache, &wanted, &mut logos_changed);
+                let fresh = read(
+                    &listener,
+                    &mut logo_cache,
+                    &wanted,
+                    &mut logos_changed,
+                    last_snapshot.as_deref(),
+                );
                 if epoch != worker_generation.load(Ordering::Acquire)
                     || pausing.load(Ordering::Acquire)
                 {
@@ -152,7 +161,10 @@ impl Feed {
                                 break;
                             }
                         }
-                        if logos_changed || last_snapshot.as_ref() != Some(&notices) {
+                        if wanted_changed
+                            || logos_changed
+                            || last_snapshot.as_ref() != Some(&notices)
+                        {
                             last_snapshot = Some(notices.clone());
                             let logos = logo_cache
                                 .entries()
@@ -266,6 +278,7 @@ fn read(
     logos: &mut Cache<String, Bitmap>,
     wanted: &[String],
     changed: &mut bool,
+    previous: Option<&[Notice]>,
 ) -> Result<Vec<Notice>> {
     if listener.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
         return Err(Error::new(E_ACCESSDENIED, "请在设置中点击“通知授权”"));
@@ -295,11 +308,45 @@ fn read(
             selected.push(entry);
         }
     }
-    for std::cmp::Reverse((_, index)) in selected {
-        // 单条不完整或已被系统移除的通知不能拖垮整个监听服务。
+    let known: HashSet<_> = previous
+        .into_iter()
+        .flatten()
+        .map(|notice| (notice.app_id.as_str(), notice.id, notice.created))
+        .collect();
+    let mut attempted = Vec::with_capacity(5);
+    // Reverse 堆的排序数组按创建时间降序，优先给新到横幅取真实图标；首次只建立基线。
+    for std::cmp::Reverse((_, index)) in selected.into_sorted_vec() {
         if let Ok(notification) = list.GetAt(index)
-            && let Ok(notice) = read_notice(notification, logos, wanted, changed)
+            && let Ok(notice) = read_notice(&notification)
         {
+            let new = previous.is_some()
+                && !known.contains(&(notice.app_id.as_str(), notice.id, notice.created));
+            if attempted.len() < 5
+                && !attempted.contains(&notice.app_id)
+                && (new || wanted.contains(&notice.app_id))
+                && logos.get(&notice.app_id).is_none()
+            {
+                attempted.push(notice.app_id.clone());
+                let image = notification
+                    .AppInfo()
+                    .and_then(|info| info.DisplayInfo())
+                    .and_then(|display| {
+                        display.GetLogo(Size {
+                            Width: 128.,
+                            Height: 128.,
+                        })
+                    })
+                    .and_then(stream_image)
+                    .map(|image| image.fit(128))
+                    .ok()
+                    .filter(Bitmap::visible)
+                    .or_else(|| super::icons::application_icon(&notice.app_id, 128));
+                if let Some(image) = image {
+                    let cost = image.bgra.len();
+                    logos.insert(notice.app_id.clone(), image, cost);
+                    *changed = true;
+                }
+            }
             result.push(notice);
         }
     }
@@ -308,12 +355,7 @@ fn read(
     Ok(result)
 }
 
-fn read_notice(
-    notification: UserNotification,
-    logos: &mut Cache<String, Bitmap>,
-    wanted: &[String],
-    changed: &mut bool,
-) -> Result<Notice> {
+fn read_notice(notification: &UserNotification) -> Result<Notice> {
     let info = notification.AppInfo()?;
     let id = info.AppUserModelId()?.to_string();
     let display = info.DisplayInfo()?;
@@ -331,19 +373,6 @@ fn read_notice(
         .collect();
     if texts.is_empty() {
         return Err(Error::new(E_FAIL, "此通知没有可显示文本"));
-    }
-    if wanted.contains(&id) && logos.get(&id).is_none() {
-        *changed = true;
-        let image = display
-            .GetLogo(Size {
-                Width: 48.,
-                Height: 48.,
-            })
-            .and_then(stream_image)
-            .map(|image| image.fit(48))
-            .unwrap_or_default();
-        let bytes = image.bgra.len();
-        logos.insert(id.clone(), image, bytes);
     }
     Ok(Notice {
         id: notification.Id()?,
@@ -415,7 +444,7 @@ pub fn environment() -> Option<String> {
             return None;
         }
         Some(format!(
-            "{build}.{ubr}:{language:04x}:{}:toast-v2-events",
+            "{build}.{ubr}:{language:04x}:{}:toast-v3-glass",
             env!("CARGO_PKG_VERSION")
         ))
     }
@@ -609,3 +638,8 @@ fn is_toast(window: HWND) -> bool {
 // 主要修改内容：通知变更由条件变量直接唤醒，暂停无限阻塞；30 秒健康校验/5 秒事件不可用兜底，快照仅变化时发布。
 // 修改目的：移除 100ms 空转和每秒全量复制，限制通知/图标/抑制记录内存。
 // 完成后简述：暂停代次过滤旧结果；只处理最多 256 条正文，32 项/512KiB 共享像素缓存，抑制仍保留资格门控。
+
+// 编号：3：修改
+// 主要修改内容：新消息发布前限量获取真实 AppInfo logo，失败回退 Shell AUMID；不缓存空图；更新渲染验证指纹。
+// 修改目的：避免卡片整个停留期只显示空方块，且新渲染路径须重新通过 toast 兼容验收。
+// 完成后简述：每快照至多提取 5 个新/可见来源图标，沿用 32 项/512KiB 缓存和暂停阻塞。

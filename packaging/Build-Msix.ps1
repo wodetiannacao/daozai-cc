@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version = '0.1.0.0',
+    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version = '0.1.1.0',
     [string]$Publisher = 'CN=DaozaiCC Development',
     [switch]$SignTest,
     [string]$CertificatePath,
@@ -90,3 +90,8 @@ try {
 # 编号：1：新增
 # 主要修改内容：构建带资源 EXE、验证/打包 MSIX、可选测试或用户证书签名、输出校验值。
 # 修改目的：让 Windows 本机和 CI 生成可安装产物；不自动安装证书、不发布、不改变远程设置。
+
+# 编号：2：修改
+# 主要修改内容：默认 MSIX 版本升至 0.1.1.0。
+# 修改目的：交付可升级安装的视觉/亮度修复包。
+# 完成后简述：签名与只读仓库权限、产物输出逻辑不变。

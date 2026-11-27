@@ -3,7 +3,7 @@ members = ["crates/core", "crates/app"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -21,3 +21,8 @@ strip = "debuginfo"
 # 编号：1：新增
 # 主要修改内容：建立共享版本、依赖及发布配置。
 # 修改目的：统一核心逻辑、Windows 程序和可重复构建。
+
+# 编号：2：修改
+# 主要修改内容：修复版升至 0.1.1，与 MSIX 版本一致。
+# 修改目的：允许覆盖升级已安装的旧包，避免同版本不同内容冲突。
+# 完成后简述：包身份、发布方式和依赖主版本不变。

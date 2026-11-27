@@ -1,6 +1,13 @@
-use super::icons::Bitmap;
+use super::{
+    glass::{Glass, Style},
+    icons::Bitmap,
+};
 use daozai_cc_core::cache::Cache;
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+use windows::UI::Composition::Compositor;
 use windows::{
     Win32::{
         Foundation::*,
@@ -8,22 +15,19 @@ use windows::{
             Direct2D::{Common::*, *},
             Direct3D::*,
             Direct3D11::*,
-            DirectComposition::*,
             DirectWrite::*,
-            Dwm::*,
             Dxgi::{Common::*, *},
         },
-        System::Registry::*,
-        UI::Controls::MARGINS,
     },
     core::*,
 };
+use windows_numerics::{Matrix3x2, Vector2};
 
 pub type Color = [f32; 4];
 pub const WHITE: Color = [1., 1., 1., 1.];
-pub const MUTED: Color = [0.76, 0.82, 0.94, 1.];
-pub const BLUE: Color = [0.18, 0.48, 0.98, 1.];
-pub const TILE: Color = [0.8, 0.86, 1., 0.14];
+pub const MUTED: Color = [0.973, 0.980, 1., 0.68];
+pub const BLUE: Color = [10. / 255., 132. / 255., 1., 0.96];
+
 pub fn bounds(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     D2D_RECT_F {
         left: x,
@@ -69,7 +73,7 @@ pub struct Device {
     d3d: ID3D11Device,
     d2d: ID2D1Device,
     dwrite: IDWriteFactory,
-    composition: IDCompositionDevice,
+    composition: Compositor,
     factory: IDXGIFactory2,
 }
 impl Device {
@@ -102,10 +106,16 @@ impl Device {
                 d3d,
                 d2d,
                 dwrite: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
-                composition: DCompositionCreateDevice(&dxgi)?,
+                composition: Compositor::new()?,
                 factory,
             }))
         }
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = self.composition.Close();
     }
 }
 
@@ -113,17 +123,18 @@ pub struct Canvas {
     pub device: Rc<Device>,
     context: ID2D1DeviceContext,
     swap: IDXGISwapChain1,
-    _target: IDCompositionTarget,
-    _visual: IDCompositionVisual,
+    glass: Glass,
+    stroke: ID2D1StrokeStyle,
     bitmap: Option<ID2D1Bitmap1>,
     images: RefCell<Cache<usize, (Bitmap, ID2D1Bitmap1)>>,
     formats: RefCell<Cache<(u32, bool), IDWriteTextFormat>>,
     brush: ID2D1SolidColorBrush,
     size: (u32, u32),
+    appeared: Cell<bool>,
     pub dpi: u32,
 }
 impl Canvas {
-    pub fn new(device: Rc<Device>, window: HWND, dpi: u32) -> Result<Self> {
+    pub fn new(device: Rc<Device>, window: HWND, dpi: u32, style: Style) -> Result<Self> {
         unsafe {
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: 1,
@@ -143,37 +154,43 @@ impl Canvas {
             let swap = device
                 .factory
                 .CreateSwapChainForComposition(&device.d3d, &desc, None)?;
-            let target = device.composition.CreateTargetForHwnd(window, true)?;
-            let visual = device.composition.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
-            device.composition.Commit()?;
+            let glass = Glass::new(&device.composition, &swap, window, style)?;
             let context = device
                 .d2d
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let mut canvas = Self {
+            let stroke = context.GetFactory()?.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            Ok(Self {
                 device,
                 context: context.clone(),
                 swap,
-                _target: target,
-                _visual: visual,
+                glass,
+                stroke,
                 bitmap: None,
                 images: RefCell::new(Cache::new(32, 2 * 1024 * 1024)),
                 formats: RefCell::new(Cache::new(16, 16)),
                 brush: context.CreateSolidColorBrush(&color(WHITE), None)?,
                 size: (0, 0),
+                appeared: Cell::new(false),
                 dpi,
-            };
-            canvas.resize(1, 1, dpi)?;
-            Ok(canvas)
+            })
         }
     }
     pub fn resize(&mut self, width: u32, height: u32, dpi: u32) -> Result<()> {
         unsafe {
             let size = (width.max(1), height.max(1));
+            let changed = self.dpi != dpi.max(96) || self.size != size;
             self.dpi = dpi.max(96);
             self.context.SetDpi(self.dpi as f32, self.dpi as f32);
-            if self.size == size {
+            if !changed {
                 return Ok(());
             }
             self.context.SetTarget(None);
@@ -201,12 +218,21 @@ impl Canvas {
                 .CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
             self.context.SetTarget(&bitmap);
             self.bitmap = Some(bitmap);
+            self.glass.resize(
+                &self.device.composition,
+                &self.device.d2d,
+                size.0,
+                size.1,
+                self.dpi,
+            )?;
             self.size = size;
             Ok(())
         }
     }
     pub fn begin(&self) {
         unsafe {
+            self.context
+                .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             self.context.BeginDraw();
             self.context.Clear(Some(&color([0., 0., 0., 0.])));
         }
@@ -215,7 +241,10 @@ impl Canvas {
         unsafe {
             self.context.EndDraw(None, None)?;
             self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
-            self.device.composition.Commit()
+            if !self.appeared.replace(true) {
+                self.glass.appear(&self.device.composition);
+            }
+            Ok(())
         }
     }
     pub fn round(&self, rect: D2D_RECT_F, radius: f32, fill: Color) {
@@ -265,7 +294,17 @@ impl Canvas {
                     w!("zh-CN"),
                 )
             {
-                let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                if let Ok(sign) = self.device.dwrite.CreateEllipsisTrimmingSign(&format) {
+                    let _ = format.SetTrimming(
+                        &DWRITE_TRIMMING {
+                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                            ..Default::default()
+                        },
+                        &sign,
+                    );
+                }
                 formats.insert(key, format, 1);
             }
             if let Some(format) = formats.get(&key) {
@@ -281,12 +320,12 @@ impl Canvas {
             }
         }
     }
-    pub fn image(&self, image: &Bitmap, rect: D2D_RECT_F) {
+    fn image_bitmap(&self, image: &Bitmap) -> Option<ID2D1Bitmap1> {
         if image.width == 0
             || image.height == 0
             || image.bgra.len() != (image.width * image.height * 4) as usize
         {
-            return;
+            return None;
         }
         let key = image.bgra.as_ptr() as usize;
         let mut images = self.images.borrow_mut();
@@ -314,91 +353,494 @@ impl Canvas {
                     images.insert(key, (image.clone(), bitmap), image.bgra.len());
                 }
             }
-            if let Some((_, bitmap)) = images.get(&key) {
+            images.get(&key).map(|(_, bitmap)| bitmap.clone())
+        }
+    }
+    pub fn image(&self, image: &Bitmap, rect: D2D_RECT_F) {
+        if let Some(bitmap) = self.image_bitmap(image) {
+            unsafe {
                 self.context.DrawBitmap(
-                    bitmap,
+                    &bitmap,
                     Some(&rect),
                     1.,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                     None,
                     None,
                 );
             }
         }
     }
-    pub fn tile(&self, x: f32, y: f32, w: f32, h: f32) {
-        self.round(bounds(x, y, w, h), 18., TILE);
-        self.outline(bounds(x, y, w, h), 18., [1., 1., 1., 0.22]);
+    pub fn image_rounded(&self, image: &Bitmap, rect: D2D_RECT_F, radius: f32) {
+        if let Some(bitmap) = self.image_bitmap(image) {
+            unsafe {
+                if let Ok(brush) = self.context.CreateBitmapBrush(&bitmap, None, None) {
+                    brush.SetInterpolationMode1(D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                    brush.SetTransform(&Matrix3x2 {
+                        M11: (rect.right - rect.left) / image.width as f32,
+                        M12: 0.,
+                        M21: 0.,
+                        M22: (rect.bottom - rect.top) / image.height as f32,
+                        M31: rect.left,
+                        M32: rect.top,
+                    });
+                    self.context.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect,
+                            radiusX: radius,
+                            radiusY: radius,
+                        },
+                        &brush,
+                    );
+                }
+            }
+        }
     }
-    pub fn slider(&self, y: f32, title: &str, value: Option<f32>, tint: Color) {
-        self.tile(14., y, 344., 70.);
-        self.text(title, bounds(28., y + 9., 260., 20.), 12., false, WHITE);
+    pub fn frosted(&self) -> bool {
+        self.glass.frosted
+    }
+    pub fn paragraph(&self, text: &str, rect: D2D_RECT_F, size: f32, bold: bool, fill: Color) {
+        let (line, lines) = daozai_cc_core::interaction::text_lines(size, rect.bottom - rect.top);
+        if lines == 0 || text.is_empty() {
+            return;
+        }
+        // 确保基础格式存在；空字符串不会产生可见像素。
+        self.text("", rect, size, bold, fill);
+        let formats = self.formats.borrow();
+        let Some(format) = formats.peek(&(size.to_bits(), bold)) else {
+            return;
+        };
+        unsafe {
+            let text: Vec<u16> = text.encode_utf16().collect();
+            if let Ok(layout) = self.device.dwrite.CreateTextLayout(
+                &text,
+                format,
+                rect.right - rect.left,
+                line * lines as f32,
+            ) {
+                let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                let _ =
+                    layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, size * 1.12);
+                self.brush.SetColor(&color(fill));
+                self.context.DrawTextLayout(
+                    Vector2 {
+                        X: rect.left,
+                        Y: rect.top,
+                    },
+                    &layout,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+        }
+    }
+    pub fn gradient(
+        &self,
+        rect: D2D_RECT_F,
+        radius: f32,
+        stops: &[(f32, Color)],
+        diagonal: bool,
+        outline: bool,
+    ) {
+        let stops: Vec<_> = stops
+            .iter()
+            .map(|(at, c)| D2D1_GRADIENT_STOP {
+                position: *at,
+                color: color(*c),
+            })
+            .collect();
+        unsafe {
+            if let Ok(collection) = self.context.cast::<ID2D1RenderTarget>().and_then(|target| {
+                target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            }) && let Ok(brush) = self.context.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 {
+                        X: rect.left,
+                        Y: rect.top,
+                    },
+                    endPoint: Vector2 {
+                        X: if diagonal { rect.right } else { rect.left },
+                        Y: rect.bottom,
+                    },
+                },
+                None,
+                &collection,
+            ) {
+                let rounded = D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                if outline {
+                    self.context
+                        .DrawRoundedRectangle(&rounded, &brush, 1.15, None);
+                } else {
+                    self.context.FillRoundedRectangle(&rounded, &brush);
+                }
+            }
+        }
+    }
+    pub fn shell(&self, rect: D2D_RECT_F, radius: f32) {
+        self.gradient(
+            rect,
+            radius,
+            &[
+                (0., [1., 1., 1., 0.16]),
+                (0.34, [0.92, 0.96, 1., 0.04]),
+                (1., [1., 1., 1., 0.]),
+            ],
+            false,
+            false,
+        );
+        self.gradient(
+            rect,
+            radius,
+            &[
+                (0., [1., 1., 1., 0.]),
+                (0.72, [1., 1., 1., 0.]),
+                (1., [0.84, 0.92, 1., 0.055]),
+            ],
+            false,
+            false,
+        );
+        let inner = D2D_RECT_F {
+            left: rect.left + 0.6,
+            top: rect.top + 0.6,
+            right: rect.right - 0.6,
+            bottom: rect.bottom - 0.6,
+        };
+        self.gradient(
+            inner,
+            radius - 0.6,
+            &[
+                (0., [1., 1., 1., 0.58]),
+                (0.34, [0.88, 0.94, 1., 0.14]),
+                (0.7, [0.86, 0.92, 1., 0.10]),
+                (1., [1., 1., 1., 0.34]),
+            ],
+            true,
+            true,
+        );
+    }
+    pub fn capsule(&self, rect: D2D_RECT_F, radius: f32, hovered: bool) {
+        self.round(
+            rect,
+            radius,
+            [1., 1., 1., if hovered { 0.22 } else { 0.13 }],
+        );
+        self.gradient(
+            rect,
+            radius,
+            &[
+                (0., [1., 1., 1., 0.22]),
+                (0.55, [1., 1., 1., 0.]),
+                (1., [1., 1., 1., 0.]),
+            ],
+            false,
+            false,
+        );
+        self.gradient(
+            D2D_RECT_F {
+                left: rect.left + 0.5,
+                top: rect.top + 0.5,
+                right: rect.right - 0.5,
+                bottom: rect.bottom - 0.5,
+            },
+            radius - 0.5,
+            &[
+                (0., [1., 1., 1., 0.26]),
+                (0.55, [1., 1., 1., 0.06]),
+                (1., [1., 1., 1., 0.14]),
+            ],
+            true,
+            true,
+        );
+    }
+    pub fn slider(&self, y: f32, title: &str, value: Option<f32>, brightness: bool, muted: bool) {
+        self.capsule(bounds(14., y, 320., 62.), 22., false);
+        self.text(title, bounds(28., y + 5., 205., 21.), 12., true, WHITE);
         self.text(
             &value
                 .map(|v| format!("{}%", (v * 100.).round() as i32))
-                .unwrap_or("不可用".into()),
-            bounds(303., y + 9., 50., 20.),
-            12.,
+                .unwrap_or("不支持".into()),
+            bounds(276., y + 5., 44., 21.),
+            11.,
             false,
             MUTED,
         );
-        self.round(
-            bounds(28., y + 36., 312., 22.),
-            11.,
-            [0.02, 0.07, 0.2, 0.45],
-        );
-        if let Some(v) = value {
-            let v = v.clamp(0., 1.);
-            self.round(bounds(28., y + 36., 312. * v, 22.), 11., tint);
-            self.round(bounds(28. + 312. * v - 13., y + 34., 26., 26.), 13., WHITE);
+        self.round(bounds(26., y + 30., 296., 22.), 11., [0., 0., 0., 0.28]);
+        if let Some(value) = value {
+            let width = (296. * value.clamp(0., 1.)).max(22.);
+            self.round(bounds(26., y + 30., width, 22.), 11., WHITE);
+            self.glyph(
+                if brightness {
+                    Glyph::Sun
+                } else {
+                    Glyph::Speaker
+                },
+                38.,
+                y + 41.,
+                13.5,
+                [0.18, 0.20, 0.24, 0.9],
+            );
+            if muted {
+                self.line(32., y + 36., 43., y + 46., 1.4, [0.18, 0.20, 0.24, 0.9]);
+            }
         }
     }
+    pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, fill: Color) {
+        unsafe {
+            self.brush.SetColor(&color(fill));
+            self.context.DrawLine(
+                Vector2 { X: x0, Y: y0 },
+                Vector2 { X: x1, Y: y1 },
+                &self.brush,
+                width,
+                &self.stroke,
+            );
+        }
+    }
+    pub fn dot(&self, x: f32, y: f32, radius: f32, fill: Color) {
+        unsafe {
+            self.brush.SetColor(&color(fill));
+            self.context.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 { X: x, Y: y },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &self.brush,
+            );
+        }
+    }
+    fn path(&self, points: &[(f32, f32)], closed: bool, fill: Color) {
+        if points.is_empty() {
+            return;
+        }
+        unsafe {
+            let _ = (|| -> Result<()> {
+                let geometry = self.context.GetFactory()?.CreatePathGeometry()?;
+                let sink = geometry.Open()?;
+                sink.BeginFigure(
+                    Vector2 {
+                        X: points[0].0,
+                        Y: points[0].1,
+                    },
+                    if closed {
+                        D2D1_FIGURE_BEGIN_FILLED
+                    } else {
+                        D2D1_FIGURE_BEGIN_HOLLOW
+                    },
+                );
+                let rest: Vec<_> = points[1..]
+                    .iter()
+                    .map(|(x, y)| Vector2 { X: *x, Y: *y })
+                    .collect();
+                sink.AddLines(&rest);
+                sink.EndFigure(if closed {
+                    D2D1_FIGURE_END_CLOSED
+                } else {
+                    D2D1_FIGURE_END_OPEN
+                });
+                sink.Close()?;
+                self.brush.SetColor(&color(fill));
+                if closed {
+                    self.context.FillGeometry(&geometry, &self.brush, None);
+                } else {
+                    self.context
+                        .DrawGeometry(&geometry, &self.brush, 1.5, &self.stroke);
+                }
+                Ok(())
+            })();
+        }
+    }
+    pub fn glyph(&self, glyph: Glyph, cx: f32, cy: f32, size: f32, fill: Color) {
+        let u = size / 18.;
+        let path = |points: &[(f32, f32)], closed| {
+            let points: Vec<_> = points
+                .iter()
+                .map(|(x, y)| (cx + x * u, cy + y * u))
+                .collect();
+            self.path(&points, closed, fill);
+        };
+        let arc = |x: f32, y: f32, r: f32, a: f32, b: f32| {
+            let points: Vec<_> = (0..=16)
+                .map(|i| {
+                    let angle = (a + (b - a) * i as f32 / 16.).to_radians();
+                    (x + r * angle.cos(), y + r * angle.sin())
+                })
+                .collect();
+            path(&points, false);
+        };
+        match glyph {
+            Glyph::Wifi => {
+                self.dot(cx, cy + 5.2 * u, 1.45 * u, fill);
+                for radius in [4.3, 7.6, 10.9] {
+                    arc(0., 5.2, radius, -134., -46.);
+                }
+            }
+            Glyph::Bluetooth => path(
+                &[
+                    (-4., -3.4),
+                    (4., 3.4),
+                    (-0.2, 7.2),
+                    (-0.2, -7.2),
+                    (4., -3.4),
+                    (-4., 3.4),
+                ],
+                false,
+            ),
+            Glyph::Sun => {
+                self.dot(cx, cy, 3.6 * u, fill);
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                    self.line(
+                        cx + 5.6 * u * a.cos(),
+                        cy + 5.6 * u * a.sin(),
+                        cx + 7.7 * u * a.cos(),
+                        cy + 7.7 * u * a.sin(),
+                        1.4,
+                        fill,
+                    );
+                }
+            }
+            Glyph::Speaker => {
+                path(
+                    &[
+                        (-7.2, -2.4),
+                        (-4., -2.4),
+                        (0., -5.8),
+                        (0., 5.8),
+                        (-4., 2.4),
+                        (-7.2, 2.4),
+                    ],
+                    true,
+                );
+                arc(-0.5, 0., 5.6, -44., 44.);
+                arc(-0.5, 0., 8., -44., 44.);
+            }
+            Glyph::Play => path(&[(-4., -6.5), (6., 0.), (-4., 6.5)], true),
+            Glyph::Pause => {
+                self.round(
+                    bounds(cx - 5.2 * u, cy - 6.2 * u, 3.6 * u, 12.4 * u),
+                    u,
+                    fill,
+                );
+                self.round(
+                    bounds(cx + 1.6 * u, cy - 6.2 * u, 3.6 * u, 12.4 * u),
+                    u,
+                    fill,
+                );
+            }
+            Glyph::Previous | Glyph::Next => {
+                let d = if matches!(glyph, Glyph::Previous) {
+                    -1.
+                } else {
+                    1.
+                };
+                path(&[(-5.5 * d, -5.5), (1. * d, 0.), (-5.5 * d, 5.5)], true);
+                path(&[(0., -5.5), (6.5 * d, 0.), (0., 5.5)], true);
+                self.line(
+                    cx + 7. * d * u,
+                    cy - 5.5 * u,
+                    cx + 7. * d * u,
+                    cy + 5.5 * u,
+                    1.6,
+                    fill,
+                );
+            }
+            Glyph::Bolt => path(
+                &[
+                    (1., -8.),
+                    (-5., 1.),
+                    (0., 1.),
+                    (-1., 8.),
+                    (6., -2.),
+                    (1., -2.),
+                ],
+                true,
+            ),
+            Glyph::Screenshot => {
+                arc(-4., 4., 3., 0., 360.);
+                arc(4., 4., 3., 0., 360.);
+                path(&[(-2., 2.), (6., -7.)], false);
+                path(&[(2., 2.), (-6., -7.)], false);
+            }
+            Glyph::Network => {
+                path(&[(-7., -2.), (-3., -6.), (1., -2.)], false);
+                path(&[(-3., -6.), (-3., 7.)], false);
+                path(&[(-1., 2.), (3., 6.), (7., 2.)], false);
+                path(&[(3., 6.), (3., -7.)], false);
+            }
+            Glyph::Bell => {
+                arc(0., -1., 5.5, -180., 0.);
+                path(
+                    &[
+                        (-5.5, -1.),
+                        (-5.5, 4.),
+                        (-7., 5.5),
+                        (7., 5.5),
+                        (5.5, 4.),
+                        (5.5, -1.),
+                    ],
+                    false,
+                );
+                self.dot(cx, cy + 7.5 * u, 1.3 * u, fill);
+            }
+            Glyph::Close => {
+                path(&[(-4., -4.), (4., 4.)], false);
+                path(&[(4., -4.), (-4., 4.)], false);
+            }
+            Glyph::Chevron => path(&[(-2., -4.), (2., 0.), (-2., 4.)], false),
+            Glyph::Settings => {
+                self.line(
+                    cx - 7. * u,
+                    cy - 4. * u,
+                    cx + 7. * u,
+                    cy - 4. * u,
+                    1.5,
+                    fill,
+                );
+                self.line(
+                    cx - 7. * u,
+                    cy + 4. * u,
+                    cx + 7. * u,
+                    cy + 4. * u,
+                    1.5,
+                    fill,
+                );
+                self.dot(cx + 3. * u, cy - 4. * u, 2.5 * u, fill);
+                self.dot(cx - 3. * u, cy + 4. * u, 2.5 * u, fill);
+            }
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub enum Glyph {
+    Wifi,
+    Bluetooth,
+    Sun,
+    Speaker,
+    Play,
+    Pause,
+    Previous,
+    Next,
+    Bolt,
+    Screenshot,
+    Network,
+    Bell,
+    Close,
+    Chevron,
+    Settings,
 }
 
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
             self.context.SetTarget(None);
-            self.bitmap = None;
-            let _ = self._visual.SetContent(None);
-            let _ = self._target.SetRoot(None);
-            let _ = self.device.composition.Commit();
         }
-    }
-}
-
-pub fn backdrop(window: HWND) -> bool {
-    unsafe {
-        let mut enabled = 1u32;
-        let mut bytes = 4;
-        let _ = RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
-            w!("EnableTransparency"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut enabled as *mut _ as _),
-            Some(&mut bytes),
-        );
-        if enabled == 0 {
-            return false;
-        }
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(window, &margins);
-        let dark = BOOL(1);
-        let _ = DwmSetWindowAttribute(
-            window,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const _ as _,
-            4,
-        );
-        let kind = DWMSBT_TRANSIENTWINDOW;
-        DwmSetWindowAttribute(window, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const _ as _, 4).is_ok()
+        self.bitmap = None;
+        // Glass 的 Drop 解绑视觉树；随后释放交换链和纹理引用。
     }
 }
 
@@ -410,3 +852,8 @@ pub fn backdrop(window: HWND) -> bool {
 // 主要修改内容：共享设备惰性创建/释放，交换链解绑清理；GPU 图片 32 项/2MiB、字体 16 项和单个画刷复用。
 // 修改目的：隐藏窗口不占用交换链/纹理，重绘时避免重复上传同一图片和创建绘图对象。
 // 完成后简述：没有新增渲染循环；缓存随 Canvas 释放，全隐藏时 Trim 并释放共享设备。
+
+// 编号：3：修改
+// 主要修改内容：透明前景接入分层圆角玻璃；MacDock 中性胶囊/光学高光、矢量图标与 DirectWrite 整行省略。
+// 修改目的：修复矩形深蓝底、字符图标和半行裁切，并保持按需绘制。
+// 完成后简述：继续共享 GPU/字体/图片缓存，隐藏时解绑释放，无常驻动画计时器。

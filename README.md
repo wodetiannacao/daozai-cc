@@ -12,6 +12,8 @@
 
 本程序不改动 Windows 任务栏，不修改岛仔，不访问系统通知数据库。代码采用 Rust + Win32/COM/WinRT + Direct2D/DirectWrite/DirectComposition，Windows 11 x64。
 
+0.1.1 对照 MacDock v3.2.0 修复玻璃合成、通知图标/排版、岛展开隐藏及亮度拖动，详见 [本轮修复说明](docs/UI-REPAIR.md)。Windows 上已反馈的旧版问题与本轮待复验项分开记录，不能仅凭编译宣称视觉完全一致。
+
 ## 当前验证结论
 
 完整功能路径已经实现，Linux Windows-target 类型检查和核心逻辑测试见 [验证记录](docs/VALIDATION.md)。本开发环境没有 Windows、岛仔和真实系统通知，**不代表 Windows 运行验收通过**；安装、通知授权、玻璃效果、硬件和兼容抑制需要按 [Windows 验收步骤](docs/WINDOWS-ACCEPTANCE.md)实测。
@@ -36,7 +38,7 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools 和 Windows S
 ./packaging/Build-Msix.ps1 -SignTest
 ```
 
-生成 `dist/DaozaiCC_0.1.0.0_x64.msix`、测试公钥证书 `dist/DaozaiCC-Development.cer`、EXE 和 SHA256。脚本不安装证书或安装包；测试证书仅用于个人验收。更换签名者时使用 `-Publisher` 和 `-CertificatePath`，Subject 必须一致，私钥不要提交。
+生成 `dist/DaozaiCC_0.1.1.0_x64.msix`、测试公钥证书 `dist/DaozaiCC-Development.cer`、EXE 和 SHA256。脚本不安装证书或安装包；测试证书仅用于个人验收。更换签名者时使用 `-Publisher` 和 `-CertificatePath`，Subject 必须一致，私钥不要提交。
 
 工作流 [.github/workflows/build.yml](.github/workflows/build.yml) 使用 `windows-latest`，产物名 `DaozaiCC-Windows-x64`，仅上传 Actions artifact；不创建 Release、不修改计费或远程设置。需要用户推送后才会运行。本次 Linux 开发未生成或运行 MSIX。
 
@@ -82,3 +84,5 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools 和 Windows S
 <!-- 编号：1：修改；主要修改内容：更新完整实现、构建/安装、使用方法和能力边界；修改目的：区分编译证明与 Windows 实机验收。 -->
 
 <!-- 编号：2：修改；主要修改内容：增加资源占用说明入口并使用完整 workspace 测试命令；修改目的：公开事件驱动和实测边界；完成后简述：保留产品功能和安装方案。 -->
+
+<!-- 编号：3：修改；主要修改内容：增加 0.1.1 视觉/亮度修复入口并同步安装包版本；修改目的：说明真实修复范围和实机待验收；完成后简述：不将类型检查当作外观验证。 -->

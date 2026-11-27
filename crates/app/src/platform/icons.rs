@@ -30,6 +30,16 @@ pub struct Bitmap {
     pub bgra: Arc<[u8]>,
 }
 impl Bitmap {
+    pub fn visible(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && self
+                .bgra
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] > 8)
+    }
     pub fn fit(self, maximum: u32) -> Self {
         if self.width.max(self.height) <= maximum || self.width == 0 || self.height == 0 {
             return self;
@@ -106,6 +116,17 @@ impl IconWorker {
         self.pending.clear();
     }
 }
+/// 通知 AppInfo logo 不可用时，按真实 AUMID 请求 Shell 图标；不生成彩色占位图。
+pub fn application_icon(aumid: &str, size: u32) -> Option<Bitmap> {
+    let app = App {
+        aumid: aumid.into(),
+        ..Default::default()
+    };
+    extract(&app, size)
+        .map(|image| image.fit(size))
+        .filter(Bitmap::visible)
+}
+
 fn extract(app: &App, size: u32) -> Option<Bitmap> {
     unsafe {
         if !app.aumid.is_empty() {
@@ -205,7 +226,7 @@ unsafe fn from_hbitmap(bitmap: HBITMAP) -> Option<Bitmap> {
         DIB_RGB_COLORS,
     );
     ReleaseDC(None, dc);
-    if rows == 0 {
+    if rows != height || bytes.iter().all(|value| *value == 0) {
         return None;
     }
     if bytes.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
@@ -331,3 +352,8 @@ pub fn stream_image(reference: impl Interface) -> Result<Bitmap> {
 // 主要修改内容：共享像素 Arc、8 项有界按需图标任务、后台结果消息唤醒、封面缩放上限 192px。
 // 修改目的：避免深拷贝、所有应用预取和原尺寸图片常驻；无任务时线程阻塞。
 // 完成后简述：图标只提取可见项，图片缓存预算在 UI 统一执行，失败结果也可缓存。
+
+// 编号：3：修改
+// 主要修改内容：通知图标增加 Shell AUMID 回退与透明像素有效性检查。
+// 修改目的：不再将空位图缓存成永久蓝色方块。
+// 完成后简述：保留限尺寸、共享像素和有界按需提取。

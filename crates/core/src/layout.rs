@@ -26,6 +26,16 @@ impl Rect {
 pub fn px(dip: f32, dpi: u32) -> i32 {
     (dip * dpi.max(96) as f32 / 96.).round() as i32
 }
+/// 透明圆角/阴影不属于卡片命中区，供 Windows 命中和通知悬停使用同一规则。
+pub fn rounded_contains(x: f32, y: f32, width: f32, height: f32, radius: f32) -> bool {
+    if x < 0. || y < 0. || x >= width || y >= height {
+        return false;
+    }
+    let radius = radius.min(width / 2.).min(height / 2.).max(0.);
+    let nearest_x = x.clamp(radius, width - radius);
+    let nearest_y = y.clamp(radius, height - radius);
+    (x - nearest_x).powi(2) + (y - nearest_y).powi(2) <= radius.powi(2)
+}
 pub fn clamp_to_work(mut r: Rect, work: Rect) -> Rect {
     r.w = r.w.min(work.w).max(0);
     r.h = r.h.min(work.h).max(0);
@@ -105,7 +115,7 @@ pub fn notifications(
     let margin = px(16., dpi);
     let gap = px(8., dpi);
     let w = px(334., dpi).min((work.w - 2 * margin).max(1));
-    let h = px(100., dpi);
+    let h = px(86., dpi);
     let center = position == NotificationPosition::BelowIsland && island.is_some();
     let x = if center {
         let i = island.unwrap();
@@ -139,6 +149,14 @@ pub fn notifications(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shadow_and_transparent_corners_are_not_clickable_or_hovered() {
+        assert!(!rounded_contains(-1., 20., 334., 86., 20.));
+        assert!(!rounded_contains(0., 0., 334., 86., 20.));
+        assert!(!rounded_contains(334., 40., 334., 86., 20.));
+        assert!(rounded_contains(20., 0., 334., 86., 20.));
+        assert!(rounded_contains(167., 43., 334., 86., 20.));
+    }
     #[test]
     fn narrow_monitor_folds_icons_without_moving_island() {
         let work = Rect {
@@ -230,3 +248,8 @@ mod tests {
 // 编号：1：新增
 // 主要修改内容：实现 DIP 布局、空间不足折叠及三种通知排布。
 // 修改目的：让多屏负坐标、缩放和任务栏工作区边界可在 Linux 验证。
+
+// 编号：2：修改
+// 主要修改内容：通知采用 MacDock 的 334×86 DIP 横幅尺寸，统一圆角卡片命中规则。
+// 修改目的：统一卡片排布与实际绘制、点击区域，正文按完整行省略。
+// 完成后简述：继续遵守工作区、DPI、堆叠和岛下避让规则。

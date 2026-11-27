@@ -1,6 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 // Windows FFI 均限制在本模块；回调不持有 Rust 界面对象，避免消息重入别名。
 mod desktop;
+mod glass;
 mod graphics;
 mod icons;
 mod mouse;
@@ -23,3 +24,8 @@ pub use util::fatal;
 // 主要修改内容：接入合并的工作结果消息唤醒。
 // 修改目的：让 UI 仅在真实事件到达时处理后台结果。
 // 完成后简述：保留原模块边界，不引入额外运行时。
+
+// 编号：3：修改
+// 主要修改内容：接入独立玻璃合成层。
+// 修改目的：修复透明圆角浮层而不改变后台服务边界。
+// 完成后简述：平台依赖继续隔离在 Windows 模块。

@@ -5,13 +5,14 @@
 | `crates/core/src/config.rs` | TOML、默认值、配置校验、热键、路径规则 |
 | `crates/core/src/model.rs` | 应用/窗口数据、AUMID/EXE 聚合后的 MRU 排序 |
 | `crates/core/src/layout.rs` | DIP/像素换算、尾巴折叠、工作区约束、通知排布 |
+| `crates/core/src/interaction.rs`、`island.rs` | 最新值去抖、文本行预算及岛展开尺寸门控 |
 | `crates/core/src/cache.rs`、`runtime.rs` | 双预算 LRU、可停止条件变量信号 |
 | `crates/core/src/notifications.rs` | 基线、去重、更新、移除、队列和计时 |
 | `crates/app/src/platform/desktop.rs` | 岛发现、WinEvent、可见性、窗口枚举和前台切换 |
 | `crates/app/src/platform/system.rs` | 系统控制工作线程、硬件/媒体/网络状态 |
 | `crates/app/src/platform/icons.rs` | 异步 Shell/窗口图标、透明位图、WIC 流解码 |
 | `crates/app/src/platform/notification.rs` | 监听工作线程、UI 授权、测试通知、严格 toast 识别/资格 |
-| `crates/app/src/platform/graphics.rs` | DirectComposition 交换链、Direct2D/DirectWrite、DWM 回退 |
+| `crates/app/src/platform/graphics.rs`、`glass.rs` | Windows Composition 圆角 HostBackdrop/阴影/tint、DXGI 透明前景、Direct2D/DirectWrite |
 | `crates/app/src/platform/settings.rs` | 原生设置控件、滚动和 DPI 布局 |
 | `crates/app/src/platform/wake.rs`、`mouse.rs` | 有界结果消息唤醒、热区鼠标事件 |
 | `crates/app/src/platform/ui.rs` | 消息循环、窗口生命周期、绘制/命中、状态协调 |
@@ -44,3 +45,7 @@ Linux 核心测试不链接 Windows API；Windows-target 检查真实编译平�
 渲染资源在可见 WM_PAINT 惰性创建，隐藏后解绑并释放交换链；全部自绘浮层隐藏时 Trim 并释放共享设备。图标、字体和纹理缓存有硬上限，媒体/图标像素以 Arc 共享，没有持续动画或每帧调度。完整间隔、缓存预算和实测步骤见 [PERFORMANCE.md](PERFORMANCE.md)。
 
 <!-- 编号：2：修改；主要修改内容：记录事件合并、后台阻塞及按需图形生命周期；修改目的：与降占用实现保持一致；完成后简述：线程与模块边界保持不变。 -->
+
+0.1.1 的合成层、字号/几何参数、拖动保护和尺寸门控详见 [UI-REPAIR.md](UI-REPAIR.md)。亮度使用容量一邮箱、250ms 去抖和至少 350ms 写间隔；拖动期间暂停采样，写后保护 700ms，快照修订号过滤旧回读。WMI/DDC 对象仅缓存当前目标，关闭且无最终待写值时释放。
+
+<!-- 编号：3：修改；主要修改内容：记录玻璃视觉树、交互邮箱及展开门控的新边界；修改目的：便于继续修复 Windows 视觉和硬件问题；完成后简述：工作线程与低频调度原则不变。 -->

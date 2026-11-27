@@ -5,7 +5,7 @@
          xmlns:uap7="http://schemas.microsoft.com/appx/manifest/uap/windows10/7"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
          IgnorableNamespaces="uap uap3 uap7 rescap">
-  <Identity Name="DaozaiCC" Publisher="CN=DaozaiCC Development" Version="0.1.0.0" ProcessorArchitecture="x64" />
+  <Identity Name="DaozaiCC" Publisher="CN=DaozaiCC Development" Version="0.1.1.0" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>岛仔控制中心</DisplayName><PublisherDisplayName>DaozaiCC</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
@@ -27,3 +27,5 @@
   </Capabilities>
 </Package>
 <!-- 编号：1：新增；主要修改内容：声明 MSIX 身份、完整信任桌面入口与通知/媒体/无线电能力；修改目的：提供 UserNotificationListener 所需的包身份。 -->
+
+<!-- 编号：2：修改；主要修改内容：同步修复版 0.1.1.0；修改目的：避免同版本安装冲突；完成后简述：保留身份、能力和 DPI 声明。 -->

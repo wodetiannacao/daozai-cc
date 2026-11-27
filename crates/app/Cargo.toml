@@ -18,7 +18,9 @@ windows = { version = "0.62", features = [
     "Foundation", "Foundation_Collections", "ApplicationModel",
     "Storage", "Storage_Search", "Storage_Streams", "Data_Xml_Dom", "UI_Notifications", "UI_Notifications_Management",
     "Media_Control", "Devices_Radios", "Devices_Enumeration", "Devices_Bluetooth",
-    "Networking_Connectivity", "System_Power", "System_UserProfile",
+    "Networking_Connectivity", "System_Power", "System_UserProfile", "System",
+    "UI_Composition", "UI_Composition_Desktop", "Graphics_Effects", "Graphics_DirectX",
+    "Win32_System_WinRT_Composition", "Win32_System_WinRT_Graphics_Direct2D",
     "Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi",
     "Win32_Graphics_Direct2D", "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11",
@@ -38,6 +40,8 @@ windows = { version = "0.62", features = [
     "Win32_UI_Input_KeyboardAndMouse"
 ] }
 windows-future = "0.3"
+windows-numerics = "0.3"
+windows-core = "0.62"
 
 # 编号：1：新增
 # 主要修改内容：配置原生 Windows UI、系统控制和 WinRT 通知依赖。
@@ -47,3 +51,8 @@ windows-future = "0.3"
 # 主要修改内容：平台依赖仅对 Windows 编译，移除未直接使用的 serde。
 # 修改目的：Linux 测试不编译无用平台入口依赖，保留核心 workspace 测试。
 # 完成后简述：没有新增外部依赖或运行时。
+
+# 编号：3：修改
+# 主要修改内容：启用 Windows.UI.Composition 与效果互操作，直接引用已锁定的 windows-core/windows-numerics。
+# 修改目的：按 MacDock 的 HostBackdrop/圆角视觉树重建玻璃，不依赖整窗系统底色。
+# 完成后简述：沿用现有 windows-rs 版本，无浏览器或持续渲染运行时。

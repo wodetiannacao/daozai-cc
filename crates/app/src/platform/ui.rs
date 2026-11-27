@@ -1,5 +1,6 @@
 use super::{
     desktop::{self, Hooks},
+    glass::Style,
     graphics::*,
     icons::{Bitmap, IconWorker},
     mouse::{self, MouseHook},
@@ -13,6 +14,7 @@ use super::{
 use daozai_cc_core::{
     cache::Cache,
     config::{Config, Hotkey},
+    island::IslandGate,
     layout::{self, Rect, TailLayout},
     model::{App, AppWindow, RecentApps},
     notifications::NotificationQueue,
@@ -48,6 +50,7 @@ const NOTICE: usize = 3;
 const CORNER: usize = 4;
 const TOAST: usize = 5;
 const FEEDBACK: usize = 6;
+const ISLAND_SETTLE: usize = 7;
 const TAIL: isize = 1;
 const PANEL: isize = 2;
 const OVERFLOW: isize = 3;
@@ -83,7 +86,9 @@ struct Surface {
     dpi: u32,
     shown: bool,
     topmost: bool,
-    glass: bool,
+    style: Style,
+    keyboard_focus: bool,
+    hover_hit: Option<usize>,
     hits: Vec<Hit>,
     focus: usize,
 }
@@ -113,10 +118,11 @@ impl Surface {
                 None,
             )?;
             SetWindowLongPtrW(window, GWLP_USERDATA, kind);
-            let glass = if kind == TAIL {
-                false
-            } else {
-                backdrop(window)
+            let style = match kind {
+                TAIL => Style::TAIL,
+                PANEL => Style::PANEL,
+                OVERFLOW => Style::POPUP,
+                _ => Style::NOTICE,
             };
 
             Ok(Self {
@@ -127,7 +133,9 @@ impl Surface {
                 dpi: 96,
                 shown: false,
                 topmost: true,
-                glass,
+                style,
+                keyboard_focus: false,
+                hover_hit: None,
                 hits: Vec::new(),
                 focus: 0,
             })
@@ -139,6 +147,7 @@ impl Surface {
             if self.rect != rect || self.dpi != dpi || self.topmost != topmost {
                 self.dpi = dpi;
                 self.rect = rect;
+                let pad = layout::px(self.style.pad, dpi);
                 SetWindowPos(
                     self.window,
                     Some(if topmost {
@@ -146,17 +155,16 @@ impl Surface {
                     } else {
                         HWND_NOTOPMOST
                     }),
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
+                    rect.x - pad,
+                    rect.y - pad,
+                    rect.w + pad * 2,
+                    rect.h + pad * 2,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 )?;
                 self.topmost = topmost;
                 if resized {
-                    let kind = GetWindowLongPtrW(self.window, GWLP_USERDATA);
-                    let radius = layout::px(if kind == TAIL { 20. } else { 24. }, dpi);
-                    let region = if kind == TAIL {
+                    // 只有黑色尾巴需要非矩形命中区。玻璃窗使用合成器圆角，阴影外围保持透明。
+                    if self.style.pad == 0. {
                         let dot = CreateEllipticRgn(
                             0,
                             layout::px(5., dpi),
@@ -169,18 +177,15 @@ impl Surface {
                                 0,
                                 rect.w + 1,
                                 rect.h + 1,
-                                radius * 2,
-                                radius * 2,
+                                layout::px(40., dpi),
+                                layout::px(40., dpi),
                             );
                             CombineRgn(Some(dot), Some(dot), Some(tail), RGN_OR);
                             let _ = DeleteObject(tail.into());
                         }
-                        dot
-                    } else {
-                        CreateRoundRectRgn(0, 0, rect.w + 1, rect.h + 1, radius * 2, radius * 2)
-                    };
-                    if SetWindowRgn(self.window, Some(region), true) == 0 {
-                        let _ = DeleteObject(region.into());
+                        if SetWindowRgn(self.window, Some(dot), true) == 0 {
+                            let _ = DeleteObject(dot.into());
+                        }
                     }
                     self.invalidate();
                 }
@@ -195,7 +200,12 @@ impl Surface {
     }
     fn ensure_canvas(&mut self) -> Result<()> {
         if self.canvas.is_none() {
-            self.canvas = Some(Canvas::new(self.device.get()?, self.window, self.dpi)?);
+            self.canvas = Some(Canvas::new(
+                self.device.get()?,
+                self.window,
+                self.dpi,
+                self.style,
+            )?);
         }
         Ok(())
     }
@@ -208,6 +218,8 @@ impl Surface {
         }
         self.canvas = None;
         self.hits.clear();
+        self.keyboard_focus = false;
+        self.hover_hit = None;
     }
     fn invalidate(&self) {
         if self.shown {
@@ -250,6 +262,45 @@ impl Drop for Surface {
 unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // 回调只处理无需业务状态的消息；所有 App 可变借用仅在外层消息循环中。
     match message {
+        WM_NCCALCSIZE if GetWindowLongPtrW(window, GWLP_USERDATA) != 0 => LRESULT(0),
+        WM_NCHITTEST if GetWindowLongPtrW(window, GWLP_USERDATA) != 0 => {
+            let kind = GetWindowLongPtrW(window, GWLP_USERDATA);
+            let pad = layout::px(
+                if kind == PANEL {
+                    14.
+                } else if kind == TAIL {
+                    0.
+                } else {
+                    12.
+                },
+                GetDpiForWindow(window),
+            );
+            let mut r = RECT::default();
+            let _ = GetWindowRect(window, &mut r);
+            let x = l.0 as u16 as i16 as i32 - r.left - pad;
+            let y = (l.0 >> 16) as u16 as i16 as i32 - r.top - pad;
+            let radius = layout::px(
+                if kind == PANEL {
+                    26.
+                } else if kind == TAIL {
+                    0.
+                } else {
+                    20.
+                },
+                GetDpiForWindow(window),
+            );
+            if layout::rounded_contains(
+                x as f32,
+                y as f32,
+                (r.right - r.left - 2 * pad) as f32,
+                (r.bottom - r.top - 2 * pad) as f32,
+                radius as f32,
+            ) {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
         WM_COMMAND | WM_CLOSE | WM_SIZE | WM_VSCROLL | WM_CAPTURECHANGED | WM_WTSSESSION_CHANGE
         | WM_DISPLAYCHANGE => {
             let _ = PostMessageW(Some(window), RELAY_BASE + message, w, l);
@@ -347,6 +398,8 @@ struct Controller {
     last_discovery: Instant,
     hovered: Option<usize>,
     timers: HashMap<usize, Instant>,
+    started: Instant,
+    island_gate: IslandGate,
 }
 
 pub fn run() -> std::result::Result<(), String> {
@@ -354,7 +407,23 @@ pub fn run() -> std::result::Result<(), String> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         RoInitialize(RO_INIT_SINGLETHREADED).map_err(|e| e.to_string())?;
     }
-    let result = run_inner();
+    let result = (|| {
+        let _dispatcher = if windows::System::DispatcherQueue::GetForCurrentThread().is_err() {
+            Some(
+                unsafe {
+                    CreateDispatcherQueueController(DispatcherQueueOptions {
+                        dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                        threadType: DQTYPE_THREAD_CURRENT,
+                        apartmentType: DQTAT_COM_NONE,
+                    })
+                }
+                .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        run_inner()
+    })();
     unsafe {
         RoUninitialize();
     }
@@ -496,6 +565,7 @@ fn run_inner() -> std::result::Result<(), String> {
     }
     app.follow().map_err(|e| e.to_string())?;
     app.refresh_apps().map_err(|e| e.to_string())?;
+    app.after_message();
     if show_settings || app.island.is_none() {
         app.show_settings();
     }
@@ -531,7 +601,15 @@ fn run_inner() -> std::result::Result<(), String> {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        for id in [MAINTENANCE, WORK, NOTICE, CORNER, TOAST, FEEDBACK] {
+        for id in [
+            MAINTENANCE,
+            WORK,
+            NOTICE,
+            CORNER,
+            TOAST,
+            FEEDBACK,
+            ISLAND_SETTLE,
+        ] {
             let _ = KillTimer(Some(host), id);
         }
         let _ = WTSUnRegisterSessionNotification(host);
@@ -621,6 +699,8 @@ impl Controller {
             last_discovery: now - Duration::from_secs(60),
             hovered: None,
             timers: HashMap::new(),
+            started: now,
+            island_gate: IslandGate::default(),
         })
     }
     fn feedback(&mut self, text: &str) {
@@ -707,6 +787,9 @@ impl Controller {
         }
         self.feed
             .pause(!config.notifications.enabled || self.locked);
+        if self.config.island != config.island {
+            self.island_gate = IslandGate::default();
+        }
         self.config = config;
         self.discover_island = true;
         self.mouse_key = None;
@@ -733,6 +816,7 @@ impl Controller {
                 GetWindowThreadProcessId(hwnd(raw), Some(&mut pid));
                 if pid != self.island_pid || title(hwnd(raw)) != self.config.island.window_title {
                     self.island = None;
+                    self.island_gate = IslandGate::default();
                     self.discover_island = true;
                 }
             }
@@ -789,12 +873,35 @@ impl Controller {
             self.icon_images.clear();
         }
         if previous_monitor != self.monitor && self.panel_open {
+            self.drag = None;
+            self.backend.set_drag(false);
+            unsafe {
+                let _ = ReleaseCapture();
+            }
             self.backend.send(Command::Refresh {
                 monitor: self.monitor,
                 panel: true,
             });
         }
-        self.tail_layout = self.island_rect.and_then(|r| {
+        let compact = self
+            .island
+            .zip(self.island_rect)
+            .is_some_and(|(raw, rect)| {
+                self.island_gate.observe_with_limits(
+                    raw,
+                    rect,
+                    dpi,
+                    self.started.elapsed().as_millis() as u64,
+                    (
+                        self.config.island.compact_max_width,
+                        self.config.island.compact_max_height,
+                    ),
+                )
+            });
+        if self.island_rect.is_some() && !compact {
+            self.island_status = "岛仔展开或正在收回，入口和应用尾巴已隐藏".into();
+        }
+        self.tail_layout = self.island_rect.filter(|_| compact).and_then(|r| {
             layout::tail(
                 r,
                 work,
@@ -840,8 +947,8 @@ impl Controller {
         Ok(())
     }
     fn panel_rect(&self) -> Rect {
-        let w = layout::px(372., self.dpi);
-        let h = layout::px(492., self.dpi);
+        let w = layout::px(348., self.dpi);
+        let h = layout::px(474., self.dpi);
         let (x, y) = self
             .tail_layout
             .map(|t| {
@@ -897,6 +1004,12 @@ impl Controller {
         self.panel_from_dot = false;
         self.panel.hide();
         self.drag = None;
+        self.backend.set_drag(false);
+        unsafe {
+            if GetCapture() == self.panel.window {
+                let _ = ReleaseCapture();
+            }
+        }
         self.snapshot.media_art = None;
         self.backend.send(Command::Refresh {
             monitor: self.monitor,
@@ -942,6 +1055,12 @@ impl Controller {
             Some(Popup::Windows(key)) => wanted.push(key.clone()),
             None => {}
         }
+        wanted.extend(self.queue.visible.iter().filter_map(|banner| {
+            self.apps
+                .iter()
+                .find(|app| app.aumid.eq_ignore_ascii_case(&banner.notice.app_id))
+                .map(|app| app.key.clone())
+        }));
         for key in wanted {
             if self.icon_images.get(&key).is_none()
                 && let Some(app) = self.apps.iter().find(|app| app.key == key)
@@ -1014,7 +1133,7 @@ impl Controller {
             self.hovered = self
                 .banners
                 .iter()
-                .position(|banner| banner.shown && mouse_inside(banner.window));
+                .position(|banner| banner.shown && mouse_inside(banner));
             if let Some(index) = self.hovered {
                 let mut tracking = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1063,6 +1182,13 @@ impl Controller {
         }
     }
     fn after_message(&mut self) {
+        self.arm(
+            ISLAND_SETTLE,
+            // 岛不可见时不重置已过期的稳定计时器，避免 10ms 最小期限反复唤醒。
+            self.island_rect
+                .and_then(|_| self.island_gate.deadline())
+                .map(|ms| self.started + Duration::from_millis(ms)),
+        );
         if !self.feedback.is_empty() && self.feedback_until <= Instant::now() {
             self.feedback.clear();
             self.panel.invalidate();
@@ -1179,19 +1305,36 @@ impl Controller {
             .as_millis()
             .min(u64::MAX as u128) as u64;
         self.last_tick = now;
-        let mut logos_changed = false;
+        let mut received_logos = None;
         for _ in 0..8 {
             let Ok(event) = self.backend.rx.try_recv() else {
                 break;
             };
             match event {
-                system::Event::Snapshot(s) => {
+                system::Event::Snapshot(mut s) => {
+                    if matches!(self.drag, Some(Action::Volume)) {
+                        s.volume = self.snapshot.volume;
+                        s.muted = self.snapshot.muted;
+                    }
+                    if (self.backend.brightness_editing()
+                        || s.brightness_revision < self.backend.brightness_revision())
+                        && self.snapshot.brightness_monitor == s.brightness_monitor
+                    {
+                        s.brightness = self.snapshot.brightness;
+                    }
                     if self.panel_open && self.snapshot != *s {
                         self.snapshot = *s;
                         self.panel.invalidate();
                     }
                 }
                 system::Event::Error(e) => self.feedback(&e),
+                system::Event::BrightnessFailure(monitor, error) => {
+                    if monitor == self.monitor {
+                        self.snapshot.brightness = None;
+                        self.panel.invalidate();
+                    }
+                    self.feedback(&error);
+                }
             }
         }
         for _ in 0..16 {
@@ -1207,6 +1350,9 @@ impl Controller {
             }
             let cost = image.bgra.len();
             self.icon_images.insert(key, image, cost);
+            for banner in &self.banners {
+                banner.invalidate();
+            }
             self.tail.invalidate();
             self.overflow.invalidate();
         }
@@ -1255,8 +1401,7 @@ impl Controller {
                     if self.queue.pending.len() > before {
                         self.suppress.last_new = Some(Instant::now());
                     }
-                    logos_changed |= self.logos != logos;
-                    self.logos = logos;
+                    received_logos = Some(logos);
                 }
             }
         }
@@ -1293,6 +1438,42 @@ impl Controller {
             self.position_banners()?;
             for b in &self.banners {
                 b.invalidate();
+            }
+        }
+        // 只保留可见与下一批（最多 5 个）来源，晋升等待横幅时复用已预取的真实图标。
+        let logo_ids: Vec<_> = self
+            .queue
+            .visible
+            .iter()
+            .map(|banner| banner.notice.app_id.as_str())
+            .chain(
+                self.queue
+                    .pending
+                    .iter()
+                    .take(5)
+                    .map(|notice| notice.app_id.as_str()),
+            )
+            .collect();
+        self.logos.retain(|id, _| logo_ids.contains(&id.as_str()));
+        let mut logos_changed = false;
+        if let Some(logos) = received_logos {
+            for (id, image) in logos
+                .into_iter()
+                .filter(|(id, _)| logo_ids.contains(&id.as_str()))
+                .take(10)
+            {
+                if self.logos.len() >= 10 && !self.logos.contains_key(&id) {
+                    continue;
+                }
+                if self
+                    .queue
+                    .visible
+                    .iter()
+                    .any(|banner| banner.notice.app_id == id)
+                {
+                    logos_changed |= self.logos.get(&id) != Some(&image);
+                }
+                self.logos.insert(id, image);
             }
         }
         if logos_changed {
@@ -1370,6 +1551,11 @@ impl Controller {
                                     self.follow()?;
                                     self.mouse.sample();
                                     self.corner_changed();
+                                    if self.hovered.is_some_and(|index| {
+                                        !self.banners.get(index).is_some_and(mouse_inside)
+                                    }) {
+                                        self.hovered = None;
+                                    }
                                 }
                                 self.tick()?;
                                 self.dismiss_deactivated();
@@ -1384,6 +1570,7 @@ impl Controller {
                             TOAST => self.process_suppression(),
                             CORNER => self.hot_corner()?,
                             FEEDBACK => {} // after_message 只在到期时撤销提示并重绘一次。
+                            ISLAND_SETTLE => self.follow()?,
                             _ => {}
                         }
                         Ok(())
@@ -1430,6 +1617,7 @@ impl Controller {
                         if Some(raw) == self.island {
                             follow = true;
                             if kind == EVENT_OBJECT_DESTROY {
+                                self.island_gate = IslandGate::default();
                                 self.discover_island = true;
                             }
                         } else if [
@@ -1630,8 +1818,12 @@ impl Controller {
                     }
                     return true;
                 }
-                WM_MOUSELEAVE if index >= 3 => {
-                    if self.hovered == Some(index - 3) {
+                WM_MOUSELEAVE => {
+                    let surface = self.surface_mut(index);
+                    if surface.hover_hit.take().is_some() {
+                        surface.invalidate();
+                    }
+                    if index >= 3 && self.hovered == Some(index - 3) {
                         let _ = self.tick();
                         self.hovered = None;
                     }
@@ -1661,32 +1853,62 @@ impl Controller {
                         }
                     }
                     let scale = self.surface(index).dpi as f32 / 96.;
-                    let x = (message.lParam.0 as u16 as i16) as f32 / scale;
-                    let y = ((message.lParam.0 >> 16) as u16 as i16) as f32 / scale;
+                    let x = (message.lParam.0 as u16 as i16) as f32 / scale
+                        - self.surface(index).style.pad;
+                    let y = ((message.lParam.0 >> 16) as u16 as i16) as f32 / scale
+                        - self.surface(index).style.pad;
                     let hit = self.surface(index).hit(x, y);
+                    if id == WM_MOUSEMOVE {
+                        let surface = self.surface_mut(index);
+                        let hovered = surface.hits.iter().rposition(|h| {
+                            x >= h.rect.left
+                                && x <= h.rect.right
+                                && y >= h.rect.top
+                                && y <= h.rect.bottom
+                        });
+                        if hovered != surface.hover_hit {
+                            surface.hover_hit = hovered;
+                            surface.invalidate();
+                        }
+                        let mut tracking = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: window,
+                            dwHoverTime: 0,
+                        };
+                        unsafe {
+                            let _ = TrackMouseEvent(&mut tracking);
+                        }
+                    }
                     if id == WM_LBUTTONDOWN {
                         if let Some((action, _)) = &hit
-                            && matches!(action, Action::Volume | Action::Brightness)
+                            && match action {
+                                Action::Volume => self.snapshot.volume.is_some(),
+                                Action::Brightness => {
+                                    self.snapshot.brightness.is_some()
+                                        && self.snapshot.brightness_monitor == self.monitor
+                                }
+                                _ => false,
+                            }
                         {
                             self.drag = Some(action.clone());
+                            self.backend.set_drag(true);
+                            self.surface_mut(index).keyboard_focus = false;
                             unsafe {
                                 SetCapture(window);
                             }
                             self.dispatch(action.clone(), Some(x));
                             self.last_drag = Instant::now();
                         }
-                    } else if id == WM_MOUSEMOVE
-                        && self.drag.is_some()
-                        && self.last_drag.elapsed() >= Duration::from_millis(60)
-                    {
+                    } else if id == WM_MOUSEMOVE && self.drag.is_some() {
                         self.dispatch(self.drag.clone().unwrap(), Some(x));
-                        self.last_drag = Instant::now();
                     } else if id == WM_LBUTTONUP {
                         if let Some(action) = self.drag.take() {
                             unsafe {
                                 let _ = ReleaseCapture();
                             }
                             self.dispatch(action, Some(x));
+                            self.backend.set_drag(false);
                         } else if let Some((action, _)) = hit {
                             self.dispatch(action, Some(x));
                         }
@@ -1708,6 +1930,7 @@ impl Controller {
                 }
                 WM_CAPTURECHANGED => {
                     self.drag = None;
+                    self.backend.set_drag(false);
                     return true;
                 }
                 WM_MOUSEWHEEL if index == 2 => {
@@ -1870,12 +2093,18 @@ impl Controller {
                 Action::Volume => {
                     if self.snapshot.volume.is_some() {
                         let value = x
-                            .map(|x| (x - 28.) / 312.)
+                            .map(|x| (x - 26.) / 296.)
                             .unwrap_or(self.snapshot.volume.unwrap())
                             .clamp(0., 1.);
-                        if self.backend.send(Command::Volume(value)) {
+                        if self.snapshot.volume != Some(value) {
                             self.snapshot.volume = Some(value);
                             self.panel.invalidate();
+                        }
+                        if self.drag.is_none()
+                            || self.last_drag.elapsed() >= Duration::from_millis(60)
+                        {
+                            self.backend.send(Command::Volume(value));
+                            self.last_drag = Instant::now();
                         }
                     }
                 }
@@ -1885,10 +2114,14 @@ impl Controller {
                 Action::Brightness => {
                     if self.snapshot.brightness_monitor == self.monitor {
                         if let Some(old) = self.snapshot.brightness {
-                            let value = x.map(|x| (x - 28.) / 312.).unwrap_or(old).clamp(0., 1.);
-                            if self.backend.send(Command::Brightness(self.monitor, value)) {
+                            let value = (x.map(|x| (x - 26.) / 296.).unwrap_or(old).clamp(0., 1.)
+                                * 100.)
+                                .round()
+                                / 100.;
+                            if self.snapshot.brightness != Some(value) {
                                 self.snapshot.brightness = Some(value);
                                 self.panel.invalidate();
+                                self.backend.send(Command::Brightness(self.monitor, value));
                             }
                         } else {
                             self.feedback("当前显示器不支持硬件亮度或 DDC/CI 已关闭");
@@ -1985,6 +2218,7 @@ impl Controller {
             return;
         }
         if [VK_TAB.0 as u32, VK_DOWN.0 as u32, VK_UP.0 as u32].contains(&key) {
+            s.keyboard_focus = true;
             let backwards = key == VK_UP.0 as u32
                 || key == VK_TAB.0 as u32 && unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
             s.focus = if backwards {
@@ -2010,7 +2244,7 @@ impl Controller {
             if let Some(value) = value {
                 let next =
                     (value + if key == VK_LEFT.0 as u32 { -0.05 } else { 0.05 }).clamp(0., 1.);
-                self.dispatch(hit.action, Some(28. + next * 312.));
+                self.dispatch(hit.action, Some(26. + next * 296.));
             }
         }
     }
@@ -2037,6 +2271,7 @@ impl Controller {
         if index <= 2 {
             self.request_icons();
         }
+        let first = self.surface(index).canvas.is_none();
         self.surface_mut(index).ensure_canvas()?;
         let (w, h, dpi) = {
             let s = self.surface(index);
@@ -2047,6 +2282,12 @@ impl Controller {
             .as_mut()
             .unwrap()
             .resize(w, h, dpi)?;
+        if first
+            && self.surface(index).style.sigma > 0.
+            && !self.surface(index).canvas.as_ref().unwrap().frosted()
+        {
+            self.store.log("此会话无法使用背景毛玻璃（系统透明效果关闭或合成能力不可用），已使用中性深色圆角回退");
+        }
         self.surface_mut(index).hits.clear();
         match index {
             0 => self.draw_tail(),
@@ -2056,10 +2297,11 @@ impl Controller {
         }
         let s = self.surface(index);
         let c = s.canvas.as_ref().unwrap();
-        if unsafe { GetForegroundWindow() } == s.window
+        if s.keyboard_focus
+            && unsafe { GetForegroundWindow() } == s.window
             && let Some(hit) = s.hits.get(s.focus.min(s.hits.len().saturating_sub(1)))
         {
-            c.outline(hit.rect, 8., [0.5, 0.8, 1., 0.9]);
+            c.outline(hit.rect, 8., [1., 1., 1., 0.6]);
         }
         c.finish()?;
         if index >= 3
@@ -2083,11 +2325,8 @@ impl Controller {
         let c = s.canvas.as_ref().unwrap();
         c.begin();
         c.round(bounds(0., 5., 30., 30.), 15., [0., 0., 0., 1.]);
-        c.outline(bounds(1., 6., 28., 28.), 14., [0.45, 0.72, 1., 0.9]);
-        c.round(bounds(7., 14., 16., 1.8), 0.9, WHITE);
-        c.round(bounds(7., 24., 16., 1.8), 0.9, WHITE);
-        c.round(bounds(16., 11., 6., 7.), 3., WHITE);
-        c.round(bounds(10., 21., 6., 7.), 3., WHITE);
+        c.outline(bounds(1., 6., 28., 28.), 14., [1., 1., 1., 0.30]);
+        c.glyph(Glyph::Settings, 15., 20., 18., WHITE);
         if let Some(layout) = self.tail_layout {
             let width = s.rect.w as f32 * 96. / s.dpi as f32;
             if layout.visible + layout.overflow > 0 {
@@ -2098,7 +2337,7 @@ impl Controller {
                 if let Some(bitmap) = self.icon_images.peek(&app.key).filter(|b| b.width > 0) {
                     c.image(bitmap, bounds(x, 5., 30., 30.));
                 } else {
-                    c.round(bounds(x, 5., 30., 30.), 8., BLUE);
+                    c.round(bounds(x, 5., 30., 30.), 8., [1., 1., 1., 0.12]);
                     c.text(
                         &app.name.chars().take(1).collect::<String>(),
                         bounds(x + 5., 8., 25., 25.),
@@ -2150,36 +2389,48 @@ impl Controller {
         let c = s.canvas.as_ref().unwrap();
         let v = &self.snapshot;
         c.begin();
-        c.round(
-            bounds(0., 0., 372., 492.),
-            26.,
-            [0.11, 0.18, 0.38, if s.glass { 0.66 } else { 1. }],
-        );
-        c.outline(bounds(0.5, 0.5, 371., 491.), 26., [0.8, 0.87, 1., 0.5]);
-        c.tile(14., 14., 168., 114.);
-        c.tile(192., 14., 166., 114.);
-        for (y, icon, title, on, detail) in [
-            (28., "⌁", "Wi-Fi", v.wifi, v.wifi_detail.as_str()),
-            (80., "ᛒ", "蓝牙", v.bluetooth, v.bluetooth_detail.as_str()),
-        ] {
-            c.round(
-                bounds(27., y, 30., 30.),
-                15.,
-                if on == Some(true) {
-                    BLUE
-                } else {
-                    [0.5, 0.55, 0.65, 0.5]
+        c.shell(bounds(0., 0., 348., 474.), 26.);
+        for (index, y, glyph, title, on, detail) in [
+            (0, 14., Glyph::Wifi, "Wi-Fi", v.wifi, v.wifi_detail.as_str()),
+            (
+                1,
+                64.,
+                Glyph::Bluetooth,
+                "蓝牙",
+                v.bluetooth,
+                v.bluetooth_detail.as_str(),
+            ),
+            (
+                5,
+                114.,
+                Glyph::Bolt,
+                "省电",
+                v.energy_saver,
+                match v.energy_saver {
+                    Some(true) => "已开启 · 系统设置",
+                    Some(false) => "未开启 · 系统设置",
+                    None => "状态未知 · 系统设置",
                 },
+            ),
+        ] {
+            c.capsule(bounds(14., y, 158., 44.), 22., s.hover_hit == Some(index));
+            let active = on == Some(true);
+            c.dot(
+                36.,
+                y + 22.,
+                15.,
+                if active { WHITE } else { [1., 1., 1., 0.16] },
             );
-            c.text(icon, bounds(35., y + 3., 22., 24.), 18., true, WHITE);
-            c.text(title, bounds(67., y - 1., 105., 20.), 14., true, WHITE);
-            c.text(detail, bounds(67., y + 20., 105., 27.), 10., false, MUTED);
+            c.glyph(glyph, 36., y + 22., 15., if active { BLUE } else { WHITE });
+            c.text(title, bounds(56., y + 5., 100., 18.), 12., true, WHITE);
+            c.text(detail, bounds(56., y + 22., 100., 17.), 10.2, false, MUTED);
         }
+        c.capsule(bounds(180., 14., 154., 144.), 24., false);
         if let Some(art) = &v.media_art {
-            c.image(art, bounds(205., 26., 40., 40.));
+            c.image_rounded(art, bounds(194., 26., 38., 38.), 9.);
         } else {
-            c.round(bounds(205., 26., 40., 40.), 10., [0.8, 0.25, 0.75, 1.]);
-            c.text("♪", bounds(217., 30., 28., 32.), 24., true, WHITE);
+            c.round(bounds(194., 26., 38., 38.), 9., [0.98, 0.26, 0.44, 0.95]);
+            c.glyph(Glyph::Speaker, 213., 45., 16., WHITE);
         }
         c.text(
             if v.media_title.is_empty() {
@@ -2191,166 +2442,147 @@ impl Controller {
             } else {
                 &v.media_title
             },
-            bounds(254., 26., 92., 25.),
-            13.,
+            bounds(194., 70., 128., 20.),
+            12.,
             true,
             WHITE,
         );
         c.text(
             &v.media_source,
-            bounds(254., 50., 92., 18.),
-            10.,
+            bounds(194., 90., 128., 18.),
+            10.2,
             false,
             MUTED,
         );
-        c.round(bounds(205., 75., 140., 4.), 2., [1., 1., 1., 0.2]);
-        if v.media_duration > 0. {
-            c.round(
-                bounds(
-                    205.,
-                    75.,
-                    140. * (v.media_position / v.media_duration).clamp(0., 1.),
-                    4.,
-                ),
-                2.,
-                WHITE,
+        for (index, x, glyph) in [
+            (2, 212., Glyph::Previous),
+            (
+                3,
+                257.,
+                if v.media_playing {
+                    Glyph::Pause
+                } else {
+                    Glyph::Play
+                },
+            ),
+            (4, 302., Glyph::Next),
+        ] {
+            if s.hover_hit == Some(index) {
+                c.dot(x, 133., 14., [1., 1., 1., 0.22]);
+            }
+            c.glyph(
+                glyph,
+                x,
+                133.,
+                if index == 3 { 15. } else { 13.5 },
+                if v.media_available { WHITE } else { MUTED },
             );
         }
-        for (x, text) in [
-            (211., "⏮"),
-            (259., if v.media_playing { "⏸" } else { "▶" }),
-            (309., "⏭"),
-        ] {
-            c.text(text, bounds(x, 90., 32., 27.), 19., false, WHITE);
+        c.capsule(bounds(14., 168., 158., 52.), 26., s.hover_hit == Some(6));
+        c.glyph(Glyph::Screenshot, 38., 194., 18., WHITE);
+        c.text("截图", bounds(62., 183., 94., 23.), 12., true, WHITE);
+        c.capsule(bounds(180., 168., 154., 52.), 24., s.hover_hit == Some(10));
+        c.outline(bounds(193., 188., 25., 13.), 3., [1., 1., 1., 0.8]);
+        c.round(bounds(219., 192., 2., 5.), 1., [1., 1., 1., 0.8]);
+        if let Some(percent) = v.battery_percent {
+            c.round(
+                bounds(195., 190., 21. * percent as f32 / 100., 9.),
+                1.5,
+                [48. / 255., 209. / 255., 88. / 255., 0.96],
+            );
         }
-        c.tile(14., 138., 168., 52.);
-        c.tile(192., 138., 166., 52.);
-        c.text("⚡", bounds(28., 150., 32., 28.), 20., false, WHITE);
+        c.text(&v.battery, bounds(228., 176., 94., 21.), 11., true, WHITE);
         c.text(
-            match v.energy_saver {
-                Some(true) => "省电 · 已开启",
-                Some(false) => "省电 · 未开启",
-                None => "省电 · 状态未知",
-            },
-            bounds(66., 150., 110., 24.),
-            13.,
-            true,
-            WHITE,
+            &v.battery_detail,
+            bounds(228., 197., 94., 17.),
+            10.2,
+            false,
+            MUTED,
         );
-        c.text("✂", bounds(207., 150., 32., 28.), 20., false, WHITE);
-        c.text("截图", bounds(245., 150., 90., 24.), 14., true, WHITE);
         c.slider(
-            200.,
-            "亮度",
+            230.,
+            if v.audio_device.is_empty() {
+                if v.muted {
+                    "声音 · 已静音"
+                } else {
+                    "声音"
+                }
+            } else {
+                &v.audio_device
+            },
+            v.volume,
+            false,
+            v.muted,
+        );
+        c.slider(
+            300.,
+            "显示器 · 亮度",
             if v.brightness_monitor == self.monitor {
                 v.brightness
             } else {
                 None
             },
-            [0.55, 0.8, 1., 1.],
-        );
-        c.slider(
-            280.,
-            &format!(
-                "{} · {}",
-                if v.muted { "已静音" } else { "音量" },
-                if v.audio_device.is_empty() {
-                    "默认输出设备"
-                } else {
-                    &v.audio_device
-                }
-            ),
-            v.volume,
-            [0.45, 0.9, 0.7, 1.],
-        );
-        c.tile(14., 360., 168., 70.);
-        c.tile(192., 360., 166., 70.);
-        c.round(bounds(27., 384., 28., 14.), 3., [1., 1., 1., 0.8]);
-        if let Some(percent) = v.battery_percent {
-            c.round(
-                bounds(29., 386., 24. * percent as f32 / 100., 10.),
-                2.,
-                [0.2, 0.8, 0.5, 1.],
-            );
-        }
-        c.text(&v.battery, bounds(65., 375., 108., 23.), 12., true, WHITE);
-        c.text(
-            &v.battery_detail,
-            bounds(65., 399., 108., 25.),
-            10.,
+            true,
             false,
-            MUTED,
         );
-        c.text("⇅", bounds(205., 380., 28., 30.), 22., false, WHITE);
-        c.text(&v.network, bounds(232., 374., 120., 22.), 12., true, WHITE);
-        c.text(
-            &format!("↓ {}  ↑ {}", rate(v.download), rate(v.upload)),
-            bounds(232., 399., 120., 24.),
-            10.,
-            false,
-            MUTED,
-        );
-        c.text("设置…", bounds(21., 444., 140., 24.), 12., false, MUTED);
-        c.text(
-            "系统设置 ›",
-            bounds(278., 444., 80., 24.),
-            12.,
-            false,
-            MUTED,
-        );
-        if self.feedback_until > Instant::now() {
-            c.text(
-                &self.feedback,
-                bounds(20., 468., 332., 20.),
-                10.,
-                false,
-                MUTED,
-            );
-        }
+        c.capsule(bounds(14., 372., 320., 50.), 22., s.hover_hit == Some(11));
+        c.glyph(Glyph::Network, 38., 397., 17., WHITE);
+        c.text(&v.network, bounds(62., 378., 260., 20.), 12., true, WHITE);
+        let detail = if self.feedback_until > Instant::now() {
+            self.feedback.clone()
+        } else {
+            format!("↓ {}   ↑ {}", rate(v.download), rate(v.upload))
+        };
+        c.text(&detail, bounds(62., 398., 260., 18.), 10.2, false, MUTED);
+        c.capsule(bounds(14., 432., 148., 28.), 14., s.hover_hit == Some(12));
+        c.capsule(bounds(172., 432., 162., 28.), 14., s.hover_hit == Some(13));
+        c.text("编辑控制…", bounds(54., 432., 100., 28.), 10.8, true, WHITE);
+        c.text("系统设置", bounds(215., 432., 90., 28.), 10.8, true, WHITE);
+        c.glyph(Glyph::Chevron, 316., 446., 10., MUTED);
         for (r, action, label) in [
-            (bounds(14., 14., 168., 56.), Action::Wifi, "Wi-Fi 开关"),
-            (bounds(14., 70., 168., 58.), Action::Bluetooth, "蓝牙开关"),
-            (bounds(202., 84., 44., 38.), Action::Media(0), "上一首"),
-            (bounds(250., 84., 44., 38.), Action::Media(1), "播放或暂停"),
-            (bounds(300., 84., 44., 38.), Action::Media(2), "下一首"),
+            (bounds(14., 14., 158., 44.), Action::Wifi, "Wi-Fi 开关"),
+            (bounds(14., 64., 158., 44.), Action::Bluetooth, "蓝牙开关"),
+            (bounds(194., 116., 36., 34.), Action::Media(0), "上一首"),
+            (bounds(239., 116., 36., 34.), Action::Media(1), "播放或暂停"),
+            (bounds(284., 116., 36., 34.), Action::Media(2), "下一首"),
             (
-                bounds(14., 138., 168., 52.),
+                bounds(14., 114., 158., 44.),
                 Action::Uri("ms-settings:batterysaver"),
                 "系统省电设置",
             ),
             (
-                bounds(192., 138., 166., 52.),
+                bounds(14., 168., 158., 52.),
                 Action::Uri("ms-screenclip:"),
                 "系统截图",
             ),
             (
-                bounds(20., 230., 326., 34.),
-                Action::Brightness,
-                "亮度；左右方向键调整",
-            ),
-            (
-                bounds(20., 310., 326., 34.),
+                bounds(54., 260., 268., 22.),
                 Action::Volume,
-                "音量；左右方向键调整",
+                "声音；左右方向键调整",
             ),
-            (bounds(14., 280., 140., 28.), Action::Mute, "静音开关"),
+            (bounds(26., 260., 26., 22.), Action::Mute, "静音开关"),
             (
-                bounds(14., 360., 168., 70.),
+                bounds(26., 330., 296., 22.),
+                Action::Brightness,
+                "硬件亮度；左右方向键调整",
+            ),
+            (
+                bounds(180., 168., 154., 52.),
                 Action::Uri("ms-settings:batterysaver"),
                 "电池设置",
             ),
             (
-                bounds(192., 360., 166., 70.),
+                bounds(14., 372., 320., 50.),
                 Action::Uri("ms-settings:network-status"),
                 "网络设置",
             ),
             (
-                bounds(14., 438., 150., 28.),
+                bounds(14., 432., 148., 28.),
                 Action::Settings,
                 "控制中心设置",
             ),
             (
-                bounds(270., 438., 88., 28.),
+                bounds(172., 432., 162., 28.),
                 Action::Uri("ms-settings:"),
                 "Windows 设置",
             ),
@@ -2363,11 +2595,7 @@ impl Controller {
         let c = s.canvas.as_ref().unwrap();
         c.begin();
         let height = s.rect.h as f32 * 96. / s.dpi as f32;
-        c.round(
-            bounds(0., 0., 320., height),
-            20.,
-            [0.08, 0.13, 0.27, if s.glass { 0.8 } else { 1. }],
-        );
+        c.shell(bounds(0., 0., 320., height), 20.);
         let mut entries = Vec::new();
         match &self.popup {
             Some(Popup::Apps) => {
@@ -2406,11 +2634,14 @@ impl Controller {
         }
         for (i, (name, detail, _, image)) in entries.iter().enumerate() {
             let y = 8. + i as f32 * 48.;
-            if let Some(image) = image {
+            if s.hover_hit == Some(i) {
+                c.round(bounds(8., y, 304., 46.), 8., [1., 1., 1., 0.14]);
+            }
+            if let Some(image) = image.filter(|image| image.width > 0) {
                 c.image(image, bounds(14., y + 7., 30., 30.));
             }
-            c.text(name, bounds(56., y + 3., 250., 23.), 13., true, WHITE);
-            c.text(detail, bounds(56., y + 26., 250., 20.), 10., false, MUTED);
+            c.text(name, bounds(56., y + 3., 246., 22.), 11.5, true, WHITE);
+            c.text(detail, bounds(56., y + 25., 246., 19.), 10.2, false, MUTED);
         }
         for (i, (name, _, action, _)) in entries.into_iter().enumerate() {
             s.add(bounds(8., 8. + i as f32 * 48., 304., 48.), action, &name);
@@ -2424,36 +2655,50 @@ impl Controller {
             return;
         };
         let n = &banner.notice;
-        c.round(
-            bounds(0., 0., 334., 100.),
-            20.,
-            [0.14, 0.25, 0.52, if s.glass { 0.7 } else { 1. }],
-        );
-        c.outline(bounds(0.5, 0.5, 333., 99.), 20., [0.8, 0.87, 1., 0.6]);
-        c.round(bounds(12., 25., 40., 40.), 11., BLUE);
-        if let Some(image) = self.logos.get(&n.app_id) {
-            c.image(image, bounds(12., 25., 40., 40.));
+        c.shell(bounds(0., 0., 334., 86.), 20.);
+        let image = self
+            .logos
+            .get(&n.app_id)
+            .filter(|image| image.width > 0)
+            .or_else(|| {
+                self.apps
+                    .iter()
+                    .find(|app| app.aumid.eq_ignore_ascii_case(&n.app_id))
+                    .and_then(|app| self.icon_images.peek(&app.key))
+                    .filter(|image| image.width > 0)
+            });
+        if let Some(image) = image {
+            c.image_rounded(image, bounds(14., 21., 40., 40.), 11.);
         } else {
-            c.text(
-                &n.app_name.chars().take(1).collect::<String>(),
-                bounds(24., 30., 28., 30.),
-                20.,
-                true,
-                WHITE,
-            );
+            // 仅在来源不提供图标且 Shell 提取也失败时显示明确中性的系统通知符号。
+            c.round(bounds(14., 21., 40., 40.), 11., [1., 1., 1., 0.12]);
+            c.glyph(Glyph::Bell, 34., 41., 21., MUTED);
         }
-        c.text(&n.app_name, bounds(63., 11., 200., 20.), 11., true, MUTED);
-        c.text("刚刚", bounds(276., 11., 34., 18.), 10., false, MUTED);
-        c.text(&n.title, bounds(63., 32., 246., 23.), 13., true, WHITE);
-        c.text(&n.body, bounds(63., 58., 246., 34.), 11., false, MUTED);
-        c.text("×", bounds(312., 7., 20., 24.), 16., false, MUTED);
+        c.text(&n.app_name, bounds(64., 12., 186., 17.), 11.4, false, MUTED);
+        c.text("刚刚", bounds(263., 12., 34., 17.), 10.5, false, MUTED);
+        c.text(
+            if n.title.is_empty() {
+                "新消息"
+            } else {
+                &n.title
+            },
+            bounds(64., 30., 248., 20.),
+            12.6,
+            true,
+            WHITE,
+        );
+        c.paragraph(&n.body, bounds(64., 50., 252., 24.), 11.4, false, MUTED);
+        if s.hover_hit == Some(1) {
+            c.dot(316., 18., 9., [1., 1., 1., 0.22]);
+        }
+        c.glyph(Glyph::Close, 316., 18., 15., MUTED);
         s.add(
-            bounds(0., 0., 310., 100.),
+            bounds(0., 0., 334., 86.),
             Action::OpenNotice(index),
             &format!("{}：{}", n.app_name, n.title),
         );
         s.add(
-            bounds(308., 3., 25., 28.),
+            bounds(304., 6., 24., 24.),
             Action::CloseNotice(index),
             "关闭此卡片，保留系统通知",
         );
@@ -2476,17 +2721,16 @@ impl Drop for Controller {
             .log("程序正常退出；已释放窗口事件和热键，未修改系统任务栏");
     }
 }
-fn mouse_inside(window: HWND) -> bool {
-    unsafe {
-        let mut p = POINT::default();
-        let mut r = RECT::default();
-        GetCursorPos(&mut p).is_ok()
-            && GetWindowRect(window, &mut r).is_ok()
-            && p.x >= r.left
-            && p.x < r.right
-            && p.y >= r.top
-            && p.y < r.bottom
-    }
+fn mouse_inside(surface: &Surface) -> bool {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.is_ok()
+        && layout::rounded_contains(
+            (point.x - surface.rect.x) as f32,
+            (point.y - surface.rect.y) as f32,
+            surface.rect.w as f32,
+            surface.rect.h as f32,
+            layout::px(surface.style.radius, surface.dpi) as f32,
+        )
 }
 fn rate(bytes: f64) -> String {
     if bytes >= 1024. * 1024. {
@@ -2511,3 +2755,8 @@ fn monitor_dpi(monitor: HMONITOR) -> u32 {
 // 主要修改内容：取消 100ms 常驻轮询；结果/窗口/鼠标事件驱动，5 秒维护、30 秒完整重扫及按需一次性期限。
 // 修改目的：静态尾巴不重绘，关闭窗口释放交换链，所有浮层隐藏时释放共享 GPU；只缓存/提取可见图标。
 // 完成后简述：面板关闭即停后台采样和媒体图片持有；热区仅进入后驻留计时，通知仅内容/悬停/到期变化处理。
+
+// 编号：3：修改
+// 主要修改内容：适配 MacDock 的 348 DIP 控制中心、真实图标通知和玻璃应用浮层；展开隐藏与拖动保护。
+// 修改目的：修复矩形底、默认蓝框、半行文字、展开偏位和高频亮度反馈。
+// 完成后简述：阴影只透明命中穿透，样式/滑块按事件更新，隐藏取消稳定期限，保留资源释放和 5/30 秒兜底。

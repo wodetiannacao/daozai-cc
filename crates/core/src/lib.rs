@@ -1,6 +1,8 @@
 //! 与操作系统无关的配置、布局、应用排序和通知队列。
 pub mod cache;
 pub mod config;
+pub mod interaction;
+pub mod island;
 pub mod layout;
 pub mod model;
 pub mod notifications;
@@ -14,3 +16,8 @@ pub mod runtime;
 // 主要修改内容：导出缓存预算与阻塞信号模块。
 // 修改目的：为低占用运行机制提供跨平台测试。
 // 完成后简述：缓存和唤醒逻辑不依赖 Windows，Linux 可直接验证。
+
+// 编号：3：修改
+// 主要修改内容：导出交互去抖、文本行预算和岛展开门控。
+// 修改目的：将本轮关键修复纳入 Linux 纯逻辑回归。
+// 完成后简述：不依赖 Windows UI 或硬件。
