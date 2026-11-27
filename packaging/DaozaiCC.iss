@@ -63,7 +63,7 @@ begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'DaozaiCC');
 end;
 
-; 编号：1：新增
-; 主要修改内容：Inno Setup 标准用户安装、开始菜单/可选桌面、默认关闭的 HKCU 自启及卸载。
-; 修改目的：普通 EXE 无证书交付，不采用自定义 C++ 安装器。
-; 完成后简述：安装默认 LocalAppData/Programs/DaozaiCC，卸载不触碰任务栏或用户系统通知。
+{ 编号：1：新增
+  主要修改内容：Inno Setup 标准用户安装、开始菜单/可选桌面、默认关闭的 HKCU 自启及卸载。
+  修改目的：普通 EXE 无证书交付，不采用自定义 C++ 安装器。
+  完成后简述：安装默认 LocalAppData/Programs/DaozaiCC，卸载不触碰任务栏或用户系统通知。 }
