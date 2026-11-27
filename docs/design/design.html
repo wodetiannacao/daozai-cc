@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{width:1560px;height:1040px;overflow:hidden}
+body{font-family:"Noto Sans CJK SC","Noto Sans SC","Microsoft YaHei",sans-serif;color:#fff;position:relative;
+ background:
+  radial-gradient(ellipse 60% 55% at 62% 62%, rgba(120,170,255,.95) 0%, rgba(70,110,230,.75) 30%, rgba(30,50,140,0) 62%),
+  radial-gradient(ellipse 45% 40% at 38% 70%, rgba(160,120,255,.7) 0%, rgba(90,60,200,0) 60%),
+  radial-gradient(ellipse 40% 35% at 75% 40%, rgba(90,220,255,.45) 0%, rgba(0,0,0,0) 60%),
+  linear-gradient(160deg,#0b1a44 0%,#14307a 40%,#1d3f9a 60%,#0b1a44 100%);}
+.bloom{position:absolute;left:560px;top:380px;width:620px;height:520px;filter:blur(2px);opacity:.85}
+.petal{position:absolute;left:250px;top:120px;width:200px;height:360px;border-radius:50% 50% 50% 50%/60% 60% 40% 40%;
+ background:linear-gradient(180deg,rgba(170,210,255,.9),rgba(60,100,230,.5));transform-origin:50% 100%;mix-blend-mode:screen}
+.desk{position:absolute;left:18px;top:18px;display:flex;flex-direction:column;gap:22px}
+.desk div{width:76px;text-align:center;font-size:12px;text-shadow:0 1px 3px #000}
+.desk i{display:block;width:44px;height:44px;margin:0 auto 6px;border-radius:8px}
+.island{position:absolute;top:0;left:575px;width:410px;height:42px;background:#000;border-radius:0 0 22px 22px;
+ display:flex;align-items:center;justify-content:space-between;padding:0 22px;box-shadow:0 6px 18px rgba(0,0,0,.35)}
+.island:before,.island:after{content:"";position:absolute;top:0;width:14px;height:14px;background:radial-gradient(circle at 0 100%,transparent 13.5px,#000 14px)}
+.island:before{left:-14px;transform:scaleX(-1)}
+.island:after{right:-14px;background:radial-gradient(circle at 100% 100%,transparent 13.5px,#000 14px);transform:scaleX(-1)}
+.ring{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-size:10px;font-weight:700}
+.bat{background:conic-gradient(#e8e8e8 0 76%,#444 76% 100%);}
+.bat span{width:24px;height:24px;border-radius:50%;background:#000;display:grid;place-items:center}
+.time{font-size:21px;font-weight:700;letter-spacing:.5px}
+.ai{width:32px;height:32px;border-radius:50%;border:3px solid;display:grid;place-items:center;font-size:13px;font-weight:800}
+.bars{display:flex;gap:3px;align-items:center}
+.bars b{width:3px;background:#fff;border-radius:2px}
+.dot{position:absolute;top:6px;left:1000px;width:30px;height:30px;border-radius:50%;background:#000;
+ box-shadow:0 0 0 2px rgba(120,180,255,.95),0 0 18px rgba(110,170,255,.9);display:grid;place-items:center;z-index:3}
+.dot svg{width:16px;height:16px}
+.tail{position:absolute;top:1px;left:1036px;height:40px;border-radius:20px;background:#000;
+ padding:5px 7px;display:flex;align-items:center;gap:6px;box-shadow:0 6px 16px rgba(0,0,0,.35);z-index:3}
+.tapp{width:30px;height:30px;position:relative;flex:none}
+.tapp .ic{width:30px;height:30px;border-radius:8px;display:grid;place-items:center;font-weight:800;font-size:15px;color:#fff;box-shadow:0 2px 6px rgba(0,0,0,.35)}
+.tapp .badge{position:absolute;right:-5px;top:-5px;min-width:15px;height:15px;border-radius:8px;background:#ff3b30;font-size:9px;font-weight:700;display:grid;place-items:center;padding:0 3px;border:1.5px solid rgba(255,255,255,.9);z-index:1}
+.tapp .mark{position:absolute;left:50%;bottom:-4px;transform:translateX(-50%);width:12px;height:3px;border-radius:2px;background:#7fb6ff}
+.tmore{width:30px;height:30px;border-radius:8px;background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.42);
+ display:grid;place-items:center;font-weight:700;font-size:12px;letter-spacing:.2px;color:#fff}
+.glass{background:linear-gradient(160deg,rgba(255,255,255,.26),rgba(255,255,255,.10));
+ backdrop-filter:blur(28px) saturate(1.6);-webkit-backdrop-filter:blur(28px) saturate(1.6);
+ border:1px solid rgba(255,255,255,.38);box-shadow:0 18px 50px rgba(5,10,40,.45),inset 0 1px 0 rgba(255,255,255,.45)}
+.tile{background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.22);border-radius:18px;box-shadow:inset 0 1px 0 rgba(255,255,255,.25)}
+.panel{position:absolute;top:56px;left:700px;width:372px;border-radius:26px;padding:14px;z-index:2}
+.row{display:flex;gap:10px}
+.conn{flex:1.05;padding:14px 12px;display:flex;flex-direction:column;justify-content:center;gap:16px}
+.ci{display:flex;align-items:center;gap:10px}
+.cbtn{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;flex:none}
+.on{background:#2f7cf6}.off{background:rgba(255,255,255,.22)}
+.ci .t{font-size:13.5px;font-weight:600;line-height:1.15}.ci .s{font-size:11px;opacity:.72}
+.media{flex:1;padding:12px;display:flex;flex-direction:column;justify-content:space-between}
+.cover{width:40px;height:40px;border-radius:10px;background:linear-gradient(135deg,#ff5f8a,#c13cff);display:grid;place-items:center;font-size:22px}
+.mt{font-size:14px;font-weight:700}.ms{font-size:11px;opacity:.72}
+.mctl{display:flex;justify-content:space-around;align-items:center;margin-top:8px}
+.prog{height:4px;border-radius:2px;background:rgba(255,255,255,.25);margin-top:8px;position:relative}
+.prog i{position:absolute;left:0;top:0;bottom:0;width:38%;background:#fff;border-radius:2px}
+.actions{display:flex;gap:10px;margin-top:10px}
+.act{flex:1;padding:10px 12px;display:flex;align-items:center;gap:10px;font-size:13.5px;font-weight:600}
+.act-ic{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;background:rgba(255,255,255,.18);
+ flex:none;border:1px solid rgba(255,255,255,.35);box-shadow:inset 0 1px 4px rgba(255,255,255,.28);font-size:14px}
+.slider{padding:10px 14px 12px;margin-top:10px}
+.sl-h{display:flex;justify-content:space-between;font-size:12px;opacity:.9;margin-bottom:8px}
+.track{height:22px;border-radius:11px;background:rgba(0,0,0,.22);position:relative;overflow:visible}
+.fill{position:absolute;left:0;top:0;bottom:0;border-radius:11px}
+.knob{position:absolute;top:-2px;width:26px;height:26px;border-radius:50%;background:#fff;box-shadow:0 2px 8px rgba(0,0,0,.35)}
+.ticon{position:absolute;left:8px;top:3px;font-size:13px}
+.bottom{display:flex;gap:10px;margin-top:10px}
+.mini{flex:1;padding:10px 12px;display:flex;gap:10px;align-items:center}
+.mini .t{font-size:13px;font-weight:600}.mini .s{font-size:10.5px;opacity:.75}
+.batico{width:30px;height:15px;border:2px solid #fff;border-radius:4px;position:relative}
+.batico:after{content:"";position:absolute;right:-5px;top:3px;width:3px;height:5px;background:#fff;border-radius:0 2px 2px 0}
+.batico i{position:absolute;left:1px;top:1px;bottom:1px;width:86%;background:#34d27b;border-radius:2px}
+.foot{display:flex;justify-content:space-between;font-size:11px;opacity:.75;margin:12px 6px 0}
+/* notification cards */
+.nstack{position:absolute;top:16px;left:1210px;width:334px;display:flex;flex-direction:column;gap:8px;z-index:6}
+.ncard{width:334px;border-radius:20px;padding:12px 28px 12px 12px;display:flex;gap:10px;align-items:flex-start;
+ box-shadow:0 12px 32px rgba(5,10,40,.38),inset 0 1px 0 rgba(255,255,255,.5)}
+.n-ico{width:40px;height:40px;border-radius:11px;display:grid;place-items:center;font-weight:800;font-size:18px;color:#fff;flex:none;margin-top:4px;box-shadow:0 2px 8px rgba(0,0,0,.28)}
+.n-body{flex:1;min-width:0}
+.n-meta{display:flex;justify-content:space-between;align-items:center;font-size:11.5px;opacity:.72;margin-bottom:2px}
+.n-app{font-weight:600}
+.n-title{font-size:13px;font-weight:700;line-height:1.35;margin:1px 0 3px}
+.n-text{font-size:11.5px;line-height:1.45;opacity:.8}
+.n-close{position:absolute;right:11px;top:10px;width:16px;height:16px;font-size:13px;opacity:.5;line-height:16px;text-align:center}
+.ncard{position:relative}
+/* annotations */
+.ann{position:absolute;font-size:12.5px;line-height:1.55;color:#fff;background:rgba(8,14,40,.62);border:1px solid rgba(255,255,255,.22);border-radius:10px;padding:7px 11px;z-index:5}
+.num{display:inline-grid;place-items:center;width:18px;height:18px;border-radius:50%;background:#ffb23f;color:#222;font-weight:800;font-size:11px;margin-right:6px;vertical-align:middle}
+.corner{position:absolute;top:0;right:0;width:90px;height:70px;background:radial-gradient(ellipse at 100% 0,rgba(255,190,80,.28),rgba(255,190,80,0) 70%);pointer-events:none}
+.taskbar{position:absolute;left:0;right:0;bottom:0;height:48px;background:rgba(32,38,60,.72);backdrop-filter:blur(20px);border-top:1px solid rgba(255,255,255,.1);display:flex;align-items:center;justify-content:center;gap:6px}
+.taskbar i{width:36px;height:36px;border-radius:7px;display:block}
+.tray{position:absolute;right:14px;top:6px;font-size:11.5px;text-align:right;line-height:1.35;opacity:.92}
+.title{position:absolute;left:24px;bottom:66px;width:470px;border-radius:16px;padding:14px 16px}
+.title h1{font-size:18px;margin-bottom:6px}
+.title p{font-size:12.5px;line-height:1.7;opacity:.92}
+</style></head><body>
+<div class="bloom">
+ <div class="petal" style="transform:rotate(-55deg)"></div><div class="petal" style="transform:rotate(-28deg)"></div>
+ <div class="petal" style="transform:rotate(0deg)"></div><div class="petal" style="transform:rotate(28deg)"></div>
+ <div class="petal" style="transform:rotate(55deg)"></div>
+</div>
+<div class="desk">
+ <div><i style="background:linear-gradient(135deg,#9fd3ff,#3c8be0)"></i>此电脑</div>
+ <div><i style="background:linear-gradient(135deg,#d9e4ef,#9fb3c8)"></i>回收站</div>
+ <div><i style="background:linear-gradient(135deg,#ffd76a,#f0a92a)"></i>岛仔补丁</div>
+</div>
+<div class="corner"></div>
+
+<div class="island">
+ <div class="ring bat"><span>76</span></div>
+ <div class="time">20:13</div>
+ <div class="ai" style="border-color:#8b5cf6">G</div>
+ <div class="ai" style="border-color:#f97316">✳</div>
+ <div class="ai" style="border-color:#3b82f6">K</div>
+ <div class="bars"><b style="height:10px"></b><b style="height:18px"></b><b style="height:13px"></b><b style="height:20px"></b><b style="height:9px"></b></div>
+</div>
+<div class="dot"><svg viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"><path d="M2 5h7M13 5h1M2 11h1M7 11h7"/><circle cx="11" cy="5" r="1.8"/><circle cx="5" cy="11" r="1.8"/></svg></div>
+
+<div class="tail">
+ <div class="tapp"><div class="ic" style="background:#07c160">微</div><div class="badge">3</div></div>
+ <div class="tapp"><div class="ic" style="background:linear-gradient(160deg,#0b57d0,#1a73e8);color:#fff">e</div><div class="mark"></div></div>
+ <div class="tapp"><div class="ic" style="background:#007acc;font-size:11px;letter-spacing:-.3px">VS</div></div>
+ <div class="tmore">+5</div>
+</div>
+
+<div class="panel glass">
+ <div class="row">
+  <div class="conn tile">
+   <div class="ci"><div class="cbtn on"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"><path d="M1.5 6a9.5 9.5 0 0 1 13 0M4 8.8a6 6 0 0 1 8 0M6.5 11.5a2.5 2.5 0 0 1 3 0"/><circle cx="8" cy="13.6" r=".9" fill="#fff"/></svg></div><div><div class="t">Wi-Fi</div><div class="s">F50-5G · 信号 82%</div></div></div>
+   <div class="ci"><div class="cbtn on"><svg width="14" height="16" viewBox="0 0 14 16" fill="none" stroke="#fff" stroke-width="1.7" stroke-linejoin="round"><path d="M3 4.5l7 6-3.5 3V2.5l3.5 3-7 6"/></svg></div><div><div class="t">蓝牙</div><div class="s">已连接 · 罗技鼠标</div></div></div>
+  </div>
+  <div class="media tile">
+   <div style="display:flex;gap:9px;align-items:center"><div class="cover">♪</div><div><div class="mt">归潮</div><div class="ms">网易云音乐</div></div></div>
+   <div class="prog"><i></i></div>
+   <div class="mctl"><span style="font-size:15px">⏮</span><span style="font-size:20px">⏸</span><span style="font-size:15px">⏭</span></div>
+  </div>
+ </div>
+ <div class="actions">
+  <div class="act tile"><div class="act-ic">⚡</div>省电</div>
+  <div class="act tile"><div class="act-ic">✂</div>截图</div>
+ </div>
+ <div class="slider tile">
+  <div class="sl-h"><span>亮度</span><span>68%</span></div>
+  <div class="track"><div class="fill" style="width:68%;background:linear-gradient(90deg,#7fc3ff,#cfe8ff)"></div><span class="ticon">☼</span><div class="knob" style="left:calc(68% - 13px)"></div></div>
+ </div>
+ <div class="slider tile">
+  <div class="sl-h"><span>音量 · 扬声器 (Realtek)</span><span>45%</span></div>
+  <div class="track"><div class="fill" style="width:45%;background:linear-gradient(90deg,#5fd39a,#bff2d5)"></div><span class="ticon">🔈</span><div class="knob" style="left:calc(45% - 13px)"></div></div>
+ </div>
+ <div class="bottom">
+  <div class="mini tile"><div class="batico"><i></i></div><div><div class="t">86% · 充电中</div><div class="s">45W · 约 24 分钟</div></div></div>
+  <div class="mini tile"><div style="font-size:17px">⇅</div><div><div class="t">网络良好</div><div class="s">延迟 32ms · ↓ 12.4MB/s</div></div></div>
+ </div>
+ <div class="foot"><span>编辑控制…</span><span>系统设置 ›</span></div>
+</div>
+
+<!-- default position: top-right stacked notifications -->
+<div class="nstack">
+ <div class="ncard glass">
+  <div class="n-ico" style="background:linear-gradient(160deg,#0b5cab,#1a6ec0)">
+   <svg width="22" height="22" viewBox="0 0 22 22" fill="none"><rect x="2.5" y="5" width="17" height="12" rx="2.2" stroke="#fff" stroke-width="1.7"/><path d="M3 6.2l8 6.2 8-6.2" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </div>
+  <div class="n-body">
+   <div class="n-meta"><span class="n-app">Outlook</span><span class="n-time">刚刚</span></div>
+   <div class="n-title">【示例】周会改到周五 15:00</div>
+   <div class="n-text">这是演示邮件，不是真实来信，请勿回复。</div>
+  </div>
+  <div class="n-close">×</div>
+ </div>
+ <div class="ncard glass">
+  <div class="n-ico" style="background:#8c52ff">坚</div>
+  <div class="n-body">
+   <div class="n-meta"><span class="n-app">坚果云</span><span class="n-time">2 分钟前</span></div>
+   <div class="n-title">【示例】同步已完成</div>
+   <div class="n-text">这是演示通知，并非真实同步记录。</div>
+  </div>
+  <div class="n-close">×</div>
+ </div>
+</div>
+
+<!-- annotations -->
+<div class="ann" style="left:170px;top:10px;width:380px"><span class="num">1</span>入口小点：贴在岛右侧，点一下展开 / 收起</div>
+<div class="ann" style="left:170px;top:62px;width:380px"><span class="num">2</span>运行中程序：紧挨小点右侧，像一条小尾巴。默认显示最近打开的 3 个，其余折叠成「+N」。显示个数可在设置中调整，默认 3。</div>
+<div class="ann" style="left:170px;top:148px;width:380px"><span class="num">3</span>小点和程序图标会随灵动岛一起隐藏和显示</div>
+<div class="ann" style="left:170px;top:200px;width:380px"><span class="num">4</span>控制中心：Wi-Fi、蓝牙、媒体、亮度、音量、电池、网络、省电、截图，磨砂玻璃</div>
+<div class="ann" style="left:170px;top:274px;width:380px"><span class="num">5</span>也可：鼠标碰右上角 / Win+Alt+C 唤出控制中心</div>
+<div class="ann" style="left:1210px;top:244px;width:334px"><span class="num">7</span>自定义通知：读取系统通知并隐藏原生 toast，用毛玻璃卡片弹出。默认在右上角；也可设为顶部居中（岛正下方）或右下角。多条堆叠。图中内容为演示，不是真实消息。</div>
+<div class="ann" style="left:1160px;top:950px;width:300px"><span class="num">6</span>系统任务栏原样保留，不隐藏、不挪走</div>
+
+<div class="title glass">
+ <h1>岛仔 · 顶部控制中心（设计稿 v4）</h1>
+ <p>常用开关、正在播放和最近打开的程序贴在岛右侧；系统通知改为自家毛玻璃卡片，默认出现在右上角。<br>屏幕 1560×1040 · Windows 11 · 仅效果示意，通知内容为演示</p>
+</div>
+
+<div class="taskbar">
+ <i style="background:linear-gradient(135deg,#5ab0ff,#1f6fe0)"></i><i style="background:#3a3f55"></i>
+ <i style="background:#07c160"></i><i style="background:linear-gradient(135deg,#36c3f0,#1a73e8)"></i>
+ <i style="background:#f0a92a"></i><i style="background:#1f7fd6"></i><i style="background:#e60026"></i>
+ <div class="tray">20:13<br>2026/11/27</div>
+</div>
+</body></html>
