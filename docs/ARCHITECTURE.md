@@ -11,13 +11,14 @@
 | `crates/app/src/platform/desktop.rs` | 岛发现、WinEvent、可见性、窗口枚举和前台切换 |
 | `crates/app/src/platform/system.rs` | 系统控制工作线程、硬件/媒体/网络状态 |
 | `crates/app/src/platform/icons.rs` | 异步 Shell/窗口图标、透明位图、WIC 流解码 |
+| `crates/app/src/platform/notification_db.rs`、`toast_identity.rs` | 系统 SQLite 只读快照、目录事件、自测 AUMID |
 | `crates/app/src/platform/notification.rs` | 监听工作线程、UI 授权、测试通知、严格 toast 识别/资格 |
 | `crates/app/src/platform/graphics.rs`、`glass.rs` | Windows Composition 圆角 HostBackdrop/阴影/tint、DXGI 透明前景、Direct2D/DirectWrite |
 | `crates/app/src/platform/settings.rs` | 原生设置控件、滚动和 DPI 布局 |
 | `crates/app/src/platform/wake.rs`、`mouse.rs` | 有界结果消息唤醒、热区鼠标事件 |
 | `crates/app/src/platform/ui.rs` | 消息循环、窗口生命周期、绘制/命中、状态协调 |
 | `crates/app/src/platform/store.rs` | 用户目录、原子配置写入、限量日志 |
-| `packaging/`、`.github/workflows/` | manifest、资源、MSIX、签名和构建产物 |
+| `packaging/`、`.github/workflows/` | EXE 资源、Inno Setup 和构建产物（MSIX 仅遗留可选） |
 
 主界面线程为 STA，后台系统控制、图标和通知线程为 MTA。消息通道有界，后台只返回普通 Rust 数据；主线程不等待 WMI/DDC、媒体和通知异步结果。通知授权和 Radio 授权在 UI 线程发起，用完成回调返回普通数据。
 
@@ -49,3 +50,7 @@ Linux 核心测试不链接 Windows API；Windows-target 检查真实编译平�
 0.1.1 的合成层、字号/几何参数、拖动保护和尺寸门控详见 [UI-REPAIR.md](UI-REPAIR.md)。亮度使用容量一邮箱、250ms 去抖和至少 350ms 写间隔；拖动期间暂停采样，写后保护 700ms，快照修订号过滤旧回读。WMI/DDC 对象仅缓存当前目标，关闭且无最终待写值时释放。
 
 <!-- 编号：3：修改；主要修改内容：记录玻璃视觉树、交互邮箱及展开门控的新边界；修改目的：便于继续修复 Windows 视觉和硬件问题；完成后简述：工作线程与低频调度原则不变。 -->
+
+0.1.2 的普通 EXE/Setup 和通知双路径详见 [SETUP-NOTIFICATIONS.md](SETUP-NOTIFICATIONS.md)。来源切换重建通知基线；Windows 合成测试使用自建库，生产查询只打开副本且只读。WinRT 身份失败不结束后台或程序。
+
+<!-- 编号：4：修改；主要修改内容：新增只读库/自测注册边界与默认安装方案；修改目的：普通 EXE 无包身份运行；完成后简述：保留 UI/硬件/玻璃和事件架构。 -->

@@ -1,0 +1,69 @@
+﻿; Inno Setup 6：普通用户安装，路径全部由编译参数/Windows 常量解析。
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.2"
+#endif
+#ifndef SourceRoot
+  #define SourceRoot "..\dist\payload"
+#endif
+#ifndef OutputRoot
+  #define OutputRoot "..\dist"
+#endif
+
+[Setup]
+AppId={{1FBA9DB7-5991-4450-82E5-8B1624B3CCD2}
+AppName=岛仔控制中心
+AppVersion={#MyAppVersion}
+AppPublisher=DaozaiCC
+AppPublisherURL=https://github.com/wodetiannacao/daozai-cc
+DefaultDirName={localappdata}\Programs\DaozaiCC
+DefaultGroupName=DaozaiCC
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputDir={#OutputRoot}
+OutputBaseFilename=DaozaiCC-Setup-{#MyAppVersion}-x64
+SetupIconFile=..\assets\app.ico
+UninstallDisplayIcon={app}\daozai-cc.exe
+LicenseFile=..\LICENSE
+Compression=lzma2
+SolidCompression=yes
+WizardStyle=modern
+CloseApplications=yes
+RestartApplications=no
+UsePreviousTasks=no
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Flags: unchecked
+Name: "autostart"; Description: "登录 Windows 时启动岛仔控制中心"; GroupDescription: "附加任务："; Flags: unchecked
+
+[Files]
+Source: "{#SourceRoot}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\岛仔控制中心"; Filename: "{app}\daozai-cc.exe"; AppUserModelID: "DaozaiCC"
+Name: "{autodesktop}\岛仔控制中心"; Filename: "{app}\daozai-cc.exe"; Tasks: desktopicon; AppUserModelID: "DaozaiCC"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "DaozaiCC"; ValueData: """{app}\daozai-cc.exe"""; Tasks: autostart; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "DaozaiCC"; Tasks: not autostart; Flags: deletevalue
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\DaozaiCC"; ValueType: string; ValueName: "DisplayName"; ValueData: "岛仔控制中心"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\DaozaiCC"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\daozai-cc.exe"
+
+[Run]
+Filename: "{app}\daozai-cc.exe"; Description: "立即启动岛仔控制中心"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'DaozaiCC');
+end;
+
+; 编号：1：新增
+; 主要修改内容：Inno Setup 标准用户安装、开始菜单/可选桌面、默认关闭的 HKCU 自启及卸载。
+; 修改目的：普通 EXE 无证书交付，不采用自定义 C++ 安装器。
+; 完成后简述：安装默认 LocalAppData/Programs/DaozaiCC，卸载不触碰任务栏或用户系统通知。

@@ -1,4 +1,4 @@
-name: Windows build and MSIX
+name: Windows build and Setup
 on:
   push:
     branches: [main]
@@ -28,16 +28,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           targets: x86_64-pc-windows-msvc
-      - run: cargo test --locked -p daozai-cc-core
-      - name: Build signed development MSIX
+      - run: cargo test --locked --target x86_64-pc-windows-msvc --all-targets
+      - name: Install Inno Setup
         shell: pwsh
-        run: ./packaging/Build-Msix.ps1 -SignTest
+        run: choco install innosetup --yes --no-progress
+      - name: Build EXE and Inno Setup
+        shell: pwsh
+        run: ./packaging/Build-Setup.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: DaozaiCC-Windows-x64
           path: |
-            dist/*.msix
-            dist/*.cer
+            dist/DaozaiCC-Setup-*-x64.exe
+            dist/*-portable.zip
             dist/daozai-cc.exe
             dist/SHA256.txt
             dist/licenses/
@@ -49,3 +52,8 @@ jobs:
 # 编号：1：新增
 # 主要修改内容：配置 Linux Windows-target 检查和 windows-latest MSIX 构建产物。
 # 修改目的：使用公开仓库标准 runner，权限只读，不推送、不发布 Release、不修改计费。
+
+# 编号：2：修改
+# 主要修改内容：windows-latest 安装 Inno Setup 并上传 Setup.exe/EXE/便携包及 SHA256/许可证。
+# 修改目的：主产物不依赖 MSIX、证书或包身份。
+# 完成后简述：保留只读权限、Linux 检查，不发布 Release 或改变计费。

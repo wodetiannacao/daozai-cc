@@ -6,8 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use windows::{
-    Storage::ApplicationData,
-    Win32::{Storage::FileSystem::*, System::Com::CoTaskMemFree, UI::Shell::*},
+    Win32::{Storage::FileSystem::*, UI::Shell::*},
     core::PCWSTR,
 };
 
@@ -17,20 +16,9 @@ pub struct Store {
 }
 impl Store {
     pub fn new(explicit: Option<&Path>) -> Result<Self, String> {
-        let data = if let Ok(data) = ApplicationData::Current()
-            .and_then(|d| d.LocalFolder())
-            .and_then(|f| f.Path())
-        {
-            PathBuf::from(data.to_string())
-        } else {
-            unsafe {
-                let path = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)
-                    .map_err(|e| e.to_string())?;
-                let text = path.to_string().map_err(|e| e.to_string())?;
-                CoTaskMemFree(Some(path.0 as *const _));
-                PathBuf::from(text).join("DaozaiCC")
-            }
-        };
+        let data = super::util::known_folder(&FOLDERID_LocalAppData)
+            .map_err(|e| e.to_string())?
+            .join("DaozaiCC");
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         Ok(Self {
             path: resolve_config(&exe, &data, explicit),
@@ -142,3 +130,8 @@ impl Store {
 // 编号：1：新增
 // 主要修改内容：实现包/用户数据路径、TOML 原子写入、错误保留及限量诊断日志。
 // 修改目的：配置不依赖工作目录，保存失败不破坏原文件。
+
+// 编号：2：修改
+// 主要修改内容：默认用户数据目录统一为 LocalAppData/DaozaiCC。
+// 修改目的：普通 EXE/Setup 安装使用同一配置，不依赖 MSIX 身份。
+// 完成后简述：保留相对配置解析、原子保存和抑制异常恢复。

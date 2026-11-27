@@ -114,7 +114,7 @@ impl Settings {
                 180,
                 590,
             )?;
-            result.button(NOTIFICATION_ACCESS, "通知读取授权", 20, 218, 140)?;
+            result.button(NOTIFICATION_ACCESS, "通知路径/授权", 20, 218, 140)?;
             result.button(RADIO_ACCESS, "无线电授权", 170, 218, 140)?;
             result.button(TEST, "发送测试通知", 320, 218, 140)?;
             result.button(PROBE, "开始抑制测试", 20, 258, 140)?;
@@ -468,3 +468,8 @@ impl Drop for Settings {
 // 主要修改内容：设置状态文字仅变化时发送 WM_SETTEXT。
 // 修改目的：低频校验不再让静态设置控件重复失效重绘。
 // 完成后简述：保持所有设置行为，仅跳过相同内容。
+
+// 编号：2：修改
+// 主要修改内容：通知入口改为路径/授权说明，普通 EXE 自动走快照兜底。
+// 修改目的：避免界面暗示必须安装 MSIX 或获得包权限。
+// 完成后简述：已有配置和兼容测试保持。

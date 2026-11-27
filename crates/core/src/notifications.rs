@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
-    pub id: u32,
+    pub id: u64,
     pub app_id: String,
     pub app_name: String,
     pub created: i64,
@@ -10,7 +10,7 @@ pub struct Notice {
     pub body: String,
 }
 impl Notice {
-    pub fn key(&self) -> (String, u32, i64) {
+    pub fn key(&self) -> (String, u64, i64) {
         (self.app_id.clone(), self.id, self.created)
     }
 }
@@ -21,12 +21,12 @@ pub struct Banner {
 }
 #[derive(Default)]
 pub struct NotificationQueue {
-    known: HashMap<(String, u32, i64), Notice>,
+    known: HashMap<(String, u64, i64), Notice>,
     initialized: bool,
     pub pending: VecDeque<Notice>,
     pub visible: Vec<Banner>,
     clock_ms: u64,
-    queued_at: HashMap<(String, u32, i64), u64>,
+    queued_at: HashMap<(String, u64, i64), u64>,
 }
 impl NotificationQueue {
     /// 第一次快照仅建立基线；不重放历史，不因本地卡片消失删除系统通知。
@@ -125,13 +125,30 @@ mod tests {
     use super::*;
     fn n(id: u32) -> Notice {
         Notice {
-            id,
+            id: id.into(),
             app_id: "test".into(),
             app_name: "测试".into(),
             created: id as i64,
             title: id.to_string(),
             body: "内容".into(),
         }
+    }
+    #[test]
+    fn source_reset_does_not_replay_history_and_ids_keep_64_bits() {
+        let mut q = NotificationQueue::default();
+        q.snapshot(vec![n(1)]);
+        let mut wide = n(2);
+        wide.id = u32::MAX as u64 + 2;
+        q.snapshot(vec![n(1), wide.clone()]);
+        q.tick(0, None, 5000, 3);
+        assert_eq!(q.visible[0].notice.id, wide.id);
+        q.reset();
+        q.snapshot(vec![wide.clone()]);
+        q.tick(0, None, 5000, 3);
+        assert!(q.visible.is_empty());
+        q.snapshot(vec![wide, n(3)]);
+        q.tick(0, None, 5000, 3);
+        assert_eq!(q.visible[0].notice.id, 3);
     }
     #[test]
     fn baseline_dedup_update_dismiss_and_removal() {
@@ -208,3 +225,8 @@ mod tests {
 // 主要修改内容：限制快照 256 条和可见 5 张，提供下一到期时间并及时清理过期索引。
 // 修改目的：通知按到期事件唤醒，不靠高频 tick，同时约束长期内存。
 // 完成后简述：空队列和纯悬停状态无需定时器，上限和计时由 Linux 测试覆盖。
+
+// 编号：3：修改
+// 主要修改内容：通知 ID 扩展为 64 位，保留通知库完整行标识。
+// 修改目的：避免 SQLite ID 截断碰撞，同时保持原有有界队列与基线。
+// 完成后简述：WinRT ID 无损提升，两条来源切换另行重建基线。

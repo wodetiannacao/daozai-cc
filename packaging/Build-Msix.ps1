@@ -1,6 +1,7 @@
+# 旧版可选路径，不是默认交付；推荐 Build-Setup.ps1。
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version = '0.1.1.0',
+    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version = '0.1.2.0',
     [string]$Publisher = 'CN=DaozaiCC Development',
     [switch]$SignTest,
     [string]$CertificatePath,
@@ -95,3 +96,8 @@ try {
 # 主要修改内容：默认 MSIX 版本升至 0.1.1.0。
 # 修改目的：交付可升级安装的视觉/亮度修复包。
 # 完成后简述：签名与只读仓库权限、产物输出逻辑不变。
+
+# 编号：3：修改
+# 主要修改内容：MSIX 降为遗留可选路径，默认交付转至 Build-Setup.ps1，版本同步。
+# 修改目的：保留旧包调试能力，不要求普通 EXE 用户安装证书。
+# 完成后简述：CI 不再调用此脚本。

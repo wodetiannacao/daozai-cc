@@ -18,7 +18,7 @@ fn main() {
             .arg(&output)
             .arg("app.rc")
             .status()
-            .expect("找不到 rc.exe，请使用 packaging/Build-Msix.ps1 设置 SDK 工具路径");
+            .expect("找不到 rc.exe，请使用 packaging/Build-Setup.ps1 设置 SDK 工具路径");
         assert!(status.success(), "Windows 资源编译失败");
         println!("cargo:rustc-link-arg={}", output.display());
     } else {
@@ -32,3 +32,8 @@ fn main() {
 // 编号：1：新增
 // 主要修改内容：将 EXE manifest/图标嵌入与类型检查解耦。
 // 修改目的：Linux 可检查全部 Windows 源码，Windows 发布构建仍带 DPI/asInvoker 声明。
+
+// 编号：2：修改
+// 主要修改内容：资源编译报错指向新的 Setup 构建脚本。
+// 修改目的：发布 EXE 的构建指引不再要求 MSIX。
+// 完成后简述：保持 Linux 类型检查与 Windows SDK 解耦。

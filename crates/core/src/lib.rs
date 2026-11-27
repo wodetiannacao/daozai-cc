@@ -7,6 +7,7 @@ pub mod layout;
 pub mod model;
 pub mod notifications;
 pub mod runtime;
+pub mod toast_payload;
 
 // 编号：1：新增
 // 主要修改内容：导出核心模块。
@@ -21,3 +22,8 @@ pub mod runtime;
 // 主要修改内容：导出交互去抖、文本行预算和岛展开门控。
 // 修改目的：将本轮关键修复纳入 Linux 纯逻辑回归。
 // 完成后简述：不依赖 Windows UI 或硬件。
+
+// 编号：4：修改
+// 主要修改内容：导出通知库载荷解码模块。
+// 修改目的：在 Linux 验证无身份通知兜底的格式边界。
+// 完成后简述：未引入平台依赖。

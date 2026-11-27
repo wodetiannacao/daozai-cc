@@ -1383,6 +1383,7 @@ impl Controller {
                 }
                 notification::Event::Access(text) => self.feedback(&text),
                 notification::Event::Snapshot {
+                    reset,
                     epoch,
                     notices,
                     logos,
@@ -1395,6 +1396,9 @@ impl Controller {
                         && probe.started.elapsed() < Duration::from_secs(20)
                     {
                         probe.read = true;
+                    }
+                    if reset {
+                        self.queue.reset();
                     }
                     let before = self.queue.pending.len();
                     self.queue.snapshot(notices);
@@ -1991,7 +1995,10 @@ impl Controller {
             settings::TEST => notification::test_toast().map_err(|e| e.to_string()),
             settings::PROBE => {
                 if !self.notification_healthy || !self.config.notifications.enabled {
-                    return Err("请先启用通知、保存配置并完成通知授权，等待状态显示监听正常".into());
+                    return Err(
+                        "请先启用通知并保存配置，等待状态显示通知读取正常（WinRT 或通知库快照）"
+                            .into(),
+                    );
                 }
                 let mut disabled = self.config.clone();
                 disabled.notifications.hide_native_toasts = false;
@@ -2760,3 +2767,8 @@ fn monitor_dpi(monitor: HMONITOR) -> u32 {
 // 主要修改内容：适配 MacDock 的 348 DIP 控制中心、真实图标通知和玻璃应用浮层；展开隐藏与拖动保护。
 // 修改目的：修复矩形底、默认蓝框、半行文字、展开偏位和高频亮度反馈。
 // 完成后简述：阴影只透明命中穿透，样式/滑块按事件更新，隐藏取消稳定期限，保留资源释放和 5/30 秒兜底。
+
+// 编号：4：修改
+// 主要修改内容：通知来源切换先清旧基线，兼容测试接受 WinRT 或数据库健康状态。
+// 修改目的：无身份兜底不重放历史或误把来源切换当成新通知。
+// 完成后简述：保持玻璃、岛隐藏、亮度及渲染资源生命周期。

@@ -3,7 +3,7 @@ members = ["crates/core", "crates/app"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -26,3 +26,8 @@ strip = "debuginfo"
 # 主要修改内容：修复版升至 0.1.1，与 MSIX 版本一致。
 # 修改目的：允许覆盖升级已安装的旧包，避免同版本不同内容冲突。
 # 完成后简述：包身份、发布方式和依赖主版本不变。
+
+# 编号：3：修改
+# 主要修改内容：版本升至 0.1.2。
+# 修改目的：交付普通 EXE、Inno Setup 和无身份通知兜底。
+# 完成后简述：安装包与工作区版本一致。

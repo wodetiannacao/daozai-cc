@@ -1,5 +1,5 @@
 use daozai_cc_core::layout::Rect;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows::{
     Win32::{
         Foundation::*,
@@ -102,3 +102,18 @@ pub fn open_file(path: &Path) -> Result<()> {
 // 编号：1：新增
 // 主要修改内容：封装字符串、进程查询、句柄释放和系统入口。
 // 修改目的：统一 FFI 所有权与错误处理，不硬编码本机路径。
+
+/// Known Folder 返回的内存无论字符串转换成败均释放。
+pub fn known_folder(id: &windows::core::GUID) -> Result<PathBuf> {
+    unsafe {
+        let value = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None)?;
+        let text = value.to_string();
+        windows::Win32::System::Com::CoTaskMemFree(Some(value.0 as _));
+        Ok(PathBuf::from(text?))
+    }
+}
+
+// 编号：2：修改
+// 主要修改内容：封装运行时 Known Folder 解析与 COM 字符串释放。
+// 修改目的：普通 EXE 的配置、通知快照和用户快捷方式不依赖包身份或本机路径。
+// 完成后简述：所有路径取自当前用户的系统 API。

@@ -122,3 +122,38 @@ Windows 目标使用 `+crt-static`，避免额外要求用户预装 Visual C++ R
 包版本升为 0.1.1.0；本机未生成 MSIX、未运行 MakeAppx/SignTool、未触发远程工作流或 Windows 安装。toast 指纹更新为 `toast-v3-glass`，旧资格自动失效，必须重新测试，仍按 2A 不可靠自动禁用；MSIX 身份与真实省电设置行为不变。没有推送、修改远程或计费设置。
 
 <!-- 编号：3：修改；主要修改内容：追加视觉/亮度修复证据、21 项测试、自查分级及待验收边界；修改目的：完整记录用户实测反馈后的修复与验证范围；完成后简述：保留前两轮历史，不将编译结果写成 Windows 运行通过。 -->
+
+## 第四轮：0.1.2 普通 EXE/Setup 与通知身份兜底（2026-11-28）
+
+基线 `e9bd3d5`。用户确认替换默认 MSIX 为普通 EXE＋Inno Setup，并授权以系统通知库快照兜底；此前“禁止读取数据库”“必须包身份”的记录属于旧方案历史。当前完整行为与限制见 [SETUP-NOTIFICATIONS.md](SETUP-NOTIFICATIONS.md)。无子代理、未读取 TaskbarController、未新增 Cargo 外部依赖。
+
+| 本机执行 | 结果 |
+|---|---|
+| `cargo test` | 通过，24 项核心测试，0 失败；Linux 应用/doc-test 各 0 项 |
+| `cargo check --target x86_64-pc-windows-msvc --all-targets` | 通过，包含真实 Windows 源码和新增 Windows 专项测试的类型检查 |
+| `cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings` | 通过 |
+| `cargo fmt --all`、`cargo fmt --all -- --check` | 通过 |
+| `git diff --check` | 通过 |
+| 静态材料核对 | Cargo/锁文件 0.1.2、Setup 0.1.2、EXE/可选 MSIX 0.1.2.0；XML/YAML 可解析，工作流仅 contents: read、windows-latest，主路径为 ISCC/Setup，无证书步骤；.iss 使用 UTF-8 BOM、最低权限和默认不勾的用户任务 |
+| 许可/源码核对 | 原 MacDock-LICENSE.txt 未变，实际参考安装器/通知文件已追加 third_party；修改过的源文件有记录，Rust 无本机绝对路径、任务栏控制或 Gamma API |
+
+新增 Linux 回归覆盖 UTF-8/UTF-16 通知载荷、异常/超限输入、应用名回退、64 位 ID 与来源重建基线；保留原配置、队列、资源、亮度、岛展开等测试。
+
+新增 **Windows 专项测试尚未运行**：用系统 winsqlite3 自建合成 WAL 数据库，验证复制含日志后读到新通知、XML 实体/CDATA/DTD 限制、64 位行 ID、只读拒绝 DELETE、源 DB/WAL 保持、复制期间变化拒绝、正常清理。已通过 Windows 类型检查；CI Windows job 改为运行全目标测试后再构建 Setup。该测试仅写自有合成测试目录，不访问真实通知库。
+
+| 自查级别 | 问题与影响 | 修复/复查 |
+|---|---|---|
+| 高危 | 无身份时原监听初始化会退出后台，自测又被 Package.Current 阻断，普通 EXE 通知不可用 | 初始化/权限失败转快照路径，自测采用用户 AUMID/自有快捷方式；状态失败不结束控制中心 |
+| 高危 | 直接连接源库或不受限 XML/SQL 可能改动系统记录、加载外部内容或无限复制 | 源库只用 read/share 模式流式复制；SQLite 路径固定为自有副本，READONLY＋固定 SELECT；系统 DLL 仅 System32；64KiB XML 禁 DTD/外部解析、32 深度，文件与缓存均限量。Windows 合成拒写/源文件测试已添加，实机仍待验证 |
+| 中等 | 路径切换若用旧集合比较，会把另一来源全部历史当成新增；32 位 ID 可能截断 SQLite 行号 | 来源变化显式 reset，本地首次仅建基线；ID 改为 u64，Linux 回归通过 |
+| 中等 | 暂停发生在读取/节流期间时，目录监视可能被重新启用并留在暂停状态 | 暂停立即停监视，迟到/过期结果分支再次停监视并清缓存，代次过滤后才发布；窗口关闭不影响必要通知监听 |
+| 中等 | Windows CRLF 使版本校验不匹配、ISCC 安装目录差异或 .iss 编码导致 CI 失败/中文乱码 | 版本 regex 支持 CRLF，兼容两种 Program Files 和显式 ISCC 路径，.iss UTF-8 BOM；已静态核对，ISCC/PowerShell 本环境无法运行 |
+| 轻微 | 便携 EXE 移动后自测快捷方式仍指向旧路径、空 AUMID 名称可能解析成 AppsFolder | 自测更新本程序自有快捷方式；空身份使用系统通知名称，不伪造来源 |
+
+代码自查未发现遗留确定性编译错误或测试失败。关键未验收风险：**真实通知库私有 schema、文件复制/WAL 一致性、权限/策略、系统 XML/SQLite 行为、目录事件延迟及 toast HWND 识别/隐藏**。文件元数据检查不是事务级快照保证，忙库可能重试；DB/WAL 超过各 128MiB、SHM 超过 8MiB 时拒绝本次读取。快照含通知内容，强杀后可能残留，下次读取清已知自有目录；用户可退出后手动删除 notification-cache。不能宣传通知读取或横幅隐藏已在 Windows 实测通过。
+
+保持默认不抑制：读取健康、卡片可绘制、本机唯一测试读到/绘制/实际隐藏并人工确认才有资格；规则升为 toast-v4-unpackaged，旧资格失效，系统更新/失败/异常会话按原门控退回原生通知。隐藏只用 ShowWindowAsync，不移出屏幕，不删除数据库记录。通知关闭/锁屏暂停；正常事件路径 30 秒健康、事件缺失 5 秒兜底、实际读取最多一秒一次，未变不重复复制/SQL；UI/GPU/亮度低占用机制保持。
+
+日志位于仓库外同级 `daozai-cc-logs/setup-*.log`，本轮工具临时目录为其 tmp/。本机未安装/运行 PowerShell、Inno、Windows SDK 链接器或 Windows UI，未生成 Setup.exe，未触发远程 CI；只有脚本、源码与可核对的本地检查。未推送、未发布 Release、未改远程/计费。用户后续推送才会生成 Actions 的 Setup/EXE/便携 ZIP/SHA256/许可 artifact；安装/卸载、自启、真实通知两路径与隐藏按 WINDOWS-ACCEPTANCE.md 验收。
+
+<!-- 编号：4：修改；主要修改内容：追加 0.1.2 检查结果、Windows 合成测试、自查和真实库待验收风险；修改目的：区分源码/类型检查与运行事实；完成后简述：保留前三轮历史并明确已确认改方案。 -->

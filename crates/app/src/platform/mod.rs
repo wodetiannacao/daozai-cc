@@ -6,9 +6,11 @@ mod graphics;
 mod icons;
 mod mouse;
 mod notification;
+mod notification_db;
 mod settings;
 mod store;
 mod system;
+mod toast_identity;
 mod ui;
 mod util;
 mod wake;
@@ -29,3 +31,8 @@ pub use util::fatal;
 // 主要修改内容：接入独立玻璃合成层。
 // 修改目的：修复透明圆角浮层而不改变后台服务边界。
 // 完成后简述：平台依赖继续隔离在 Windows 模块。
+
+// 编号：4：修改
+// 主要修改内容：接入通知库只读兜底与普通 EXE toast 注册。
+// 修改目的：移除运行时对 MSIX 身份的依赖。
+// 完成后简述：保留平台隔离和原服务边界。
