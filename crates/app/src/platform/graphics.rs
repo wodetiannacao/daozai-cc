@@ -1,5 +1,6 @@
 use super::icons::Bitmap;
-use std::rc::Rc;
+use daozai_cc_core::cache::Cache;
+use std::{cell::RefCell, rc::Rc};
 use windows::{
     Win32::{
         Foundation::*,
@@ -37,6 +38,30 @@ fn color(c: Color) -> D2D1_COLOR_F {
         g: c[1],
         b: c[2],
         a: c[3],
+    }
+}
+
+/// 所有浮层共享设备；全部隐藏时释放，显示时惰性重建。
+#[derive(Default)]
+pub struct DevicePool(RefCell<Option<Rc<Device>>>);
+impl DevicePool {
+    pub fn get(&self) -> Result<Rc<Device>> {
+        if let Some(device) = self.0.borrow().as_ref() {
+            return Ok(device.clone());
+        }
+        let device = Device::new()?;
+        *self.0.borrow_mut() = Some(device.clone());
+        Ok(device)
+    }
+    pub fn release(&self) {
+        if let Some(device) = self.0.borrow_mut().take() {
+            unsafe {
+                device.d2d.ClearResources(0);
+                if let Ok(dxgi) = device.d3d.cast::<IDXGIDevice3>() {
+                    dxgi.Trim();
+                }
+            }
+        }
     }
 }
 
@@ -91,6 +116,9 @@ pub struct Canvas {
     _target: IDCompositionTarget,
     _visual: IDCompositionVisual,
     bitmap: Option<ID2D1Bitmap1>,
+    images: RefCell<Cache<usize, (Bitmap, ID2D1Bitmap1)>>,
+    formats: RefCell<Cache<(u32, bool), IDWriteTextFormat>>,
+    brush: ID2D1SolidColorBrush,
     size: (u32, u32),
     pub dpi: u32,
 }
@@ -125,11 +153,14 @@ impl Canvas {
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             let mut canvas = Self {
                 device,
-                context,
+                context: context.clone(),
                 swap,
                 _target: target,
                 _visual: visual,
                 bitmap: None,
+                images: RefCell::new(Cache::new(32, 2 * 1024 * 1024)),
+                formats: RefCell::new(Cache::new(16, 16)),
+                brush: context.CreateSolidColorBrush(&color(WHITE), None)?,
                 size: (0, 0),
                 dpi,
             };
@@ -189,38 +220,38 @@ impl Canvas {
     }
     pub fn round(&self, rect: D2D_RECT_F, radius: f32, fill: Color) {
         unsafe {
-            if let Ok(brush) = self.context.CreateSolidColorBrush(&color(fill), None) {
-                self.context.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect,
-                        radiusX: radius,
-                        radiusY: radius,
-                    },
-                    &brush,
-                );
-            }
+            self.brush.SetColor(&color(fill));
+            self.context.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &self.brush,
+            );
         }
     }
     pub fn outline(&self, rect: D2D_RECT_F, radius: f32, fill: Color) {
         unsafe {
-            if let Ok(brush) = self.context.CreateSolidColorBrush(&color(fill), None) {
-                self.context.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect,
-                        radiusX: radius,
-                        radiusY: radius,
-                    },
-                    &brush,
-                    1.,
-                    None,
-                );
-            }
+            self.brush.SetColor(&color(fill));
+            self.context.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &self.brush,
+                1.,
+                None,
+            );
         }
     }
     pub fn text(&self, text: &str, rect: D2D_RECT_F, size: f32, bold: bool, fill: Color) {
         unsafe {
-            if let (Ok(format), Ok(brush)) = (
-                self.device.dwrite.CreateTextFormat(
+            let key = (size.to_bits(), bold);
+            let mut formats = self.formats.borrow_mut();
+            if formats.get(&key).is_none()
+                && let Ok(format) = self.device.dwrite.CreateTextFormat(
                     w!("Microsoft YaHei UI"),
                     None,
                     if bold {
@@ -232,15 +263,18 @@ impl Canvas {
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
                     w!("zh-CN"),
-                ),
-                self.context.CreateSolidColorBrush(&color(fill), None),
-            ) {
+                )
+            {
                 let _ = format.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                formats.insert(key, format, 1);
+            }
+            if let Some(format) = formats.get(&key) {
+                self.brush.SetColor(&color(fill));
                 self.context.DrawText(
                     &text.encode_utf16().collect::<Vec<_>>(),
-                    &format,
+                    format,
                     &rect,
-                    &brush,
+                    &self.brush,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
@@ -254,27 +288,35 @@ impl Canvas {
         {
             return;
         }
+        let key = image.bgra.as_ptr() as usize;
+        let mut images = self.images.borrow_mut();
         unsafe {
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.,
-                dpiY: 96.,
-                ..Default::default()
-            };
-            if let Ok(bitmap) = self.context.CreateBitmap(
-                D2D_SIZE_U {
-                    width: image.width,
-                    height: image.height,
-                },
-                Some(image.bgra.as_ptr() as _),
-                image.width * 4,
-                &props,
-            ) {
+            if images.get(&key).is_none() {
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                    ..Default::default()
+                };
+                if let Ok(bitmap) = self.context.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: image.width,
+                        height: image.height,
+                    },
+                    Some(image.bgra.as_ptr() as _),
+                    image.width * 4,
+                    &props,
+                ) {
+                    // 保留 Arc 像素所有权，防止地址复用导致纹理缓存命中错误。
+                    images.insert(key, (image.clone(), bitmap), image.bgra.len());
+                }
+            }
+            if let Some((_, bitmap)) = images.get(&key) {
                 self.context.DrawBitmap(
-                    &bitmap,
+                    bitmap,
                     Some(&rect),
                     1.,
                     D2D1_INTERPOLATION_MODE_LINEAR,
@@ -309,6 +351,18 @@ impl Canvas {
             let v = v.clamp(0., 1.);
             self.round(bounds(28., y + 36., 312. * v, 22.), 11., tint);
             self.round(bounds(28. + 312. * v - 13., y + 34., 26., 26.), 13., WHITE);
+        }
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            self.context.SetTarget(None);
+            self.bitmap = None;
+            let _ = self._visual.SetContent(None);
+            let _ = self._target.SetRoot(None);
+            let _ = self.device.composition.Commit();
         }
     }
 }
@@ -351,3 +405,8 @@ pub fn backdrop(window: HWND) -> bool {
 // 编号：1：新增
 // 主要修改内容：实现共享 D3D/Direct2D/DirectWrite/DirectComposition 渲染和 DWM 玻璃回退。
 // 修改目的：原生透明圆角浮窗，不依赖浏览器；仅在状态变化时绘制，设备错误可重建。
+
+// 编号：2：修改
+// 主要修改内容：共享设备惰性创建/释放，交换链解绑清理；GPU 图片 32 项/2MiB、字体 16 项和单个画刷复用。
+// 修改目的：隐藏窗口不占用交换链/纹理，重绘时避免重复上传同一图片和创建绘图对象。
+// 完成后简述：没有新增渲染循环；缓存随 Canvas 释放，全隐藏时 Trim 并释放共享设备。

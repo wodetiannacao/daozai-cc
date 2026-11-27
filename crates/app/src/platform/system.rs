@@ -1,6 +1,11 @@
+use super::wake::{Sender, Wake};
 use std::{
     collections::HashMap,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -66,76 +71,117 @@ pub struct Backend {
     pub tx: SyncSender<Command>,
     pub rx: Receiver<Event>,
     worker: Option<thread::JoinHandle<()>>,
+    active: Arc<AtomicBool>,
+    monitor: Arc<AtomicIsize>,
 }
 impl Backend {
-    pub fn start() -> Self {
+    pub fn start(wake: Wake) -> Self {
         let (tx, commands) = mpsc::sync_channel(16);
-        let (events, rx) = mpsc::sync_channel(8);
+        let (events, rx) = Sender::channel(4, wake);
+        let active = Arc::new(AtomicBool::new(false));
+        let monitor = Arc::new(AtomicIsize::new(0));
+        let visible = active.clone();
+        let target = monitor.clone();
         let worker = thread::spawn(move || {
             if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
-                let _ = events.try_send(Event::Error("系统控制线程初始化失败".into()));
+                let _ = events.send(Event::Error("系统控制线程初始化失败".into()));
                 return;
             }
-            let mut monitor = 0isize;
-            let mut panel = false;
             let mut counters = Counters::default();
+            let mut snapshot = Snapshot::default();
+            let mut artwork = MediaCache::default();
+            let mut last_hardware = Instant::now() - Duration::from_secs(60);
             loop {
-                let first = commands.recv_timeout(Duration::from_secs(2));
-                let mut refresh = false;
-                match first {
-                    Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Ok(Command::Refresh {
-                        monitor: m,
-                        panel: p,
-                    }) => {
-                        monitor = m;
-                        panel = p;
-                        refresh = true;
-                    }
-                    Ok(mut command) => {
-                        // 滑块后续值覆盖队列中的同类值；不在 UI 线程调用硬件 API。
-                        let mut deferred = Vec::new();
-                        while let Ok(next) = commands.try_recv() {
-                            match (&command, &next) {
-                                (Command::Volume(_), Command::Volume(_))
-                                | (Command::Brightness(_, _), Command::Brightness(_, _)) => {
-                                    command = next
-                                }
-                                _ => deferred.push(next),
-                            }
-                        }
-                        if let Err(e) = execute(command) {
-                            let _ = events.try_send(Event::Error(e.to_string()));
-                        }
-                        for command in deferred {
-                            match command {
-                                Command::Stop => {
-                                    unsafe {
-                                        RoUninitialize();
-                                    }
-                                    return;
-                                }
-                                Command::Refresh {
-                                    monitor: m,
-                                    panel: p,
-                                } => {
-                                    monitor = m;
-                                    panel = p;
-                                }
-                                other => {
-                                    if let Err(e) = execute(other) {
-                                        let _ = events.try_send(Event::Error(e.to_string()));
-                                    }
-                                }
-                            }
-                        }
-                        refresh = true;
-                    }
+                // 隐藏时没有超时，直接阻塞；2 秒仅用于可见面板的网速/媒体/音量采样。
+                let received = if visible.load(Ordering::Acquire) {
+                    commands.recv_timeout(Duration::from_secs(2))
+                } else {
+                    commands
+                        .recv()
+                        .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                };
+                let mut hardware = false;
+                let mut brightness = false;
+                let mut work = Vec::with_capacity(17);
+                match received {
+                    Ok(command) => work.push(command),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
-                if panel || refresh {
-                    let snapshot = query(monitor, panel, &mut counters);
-                    let _ = events.try_send(Event::Snapshot(Box::new(snapshot)));
+                // 固定批大小，生产者持续写入也不能形成无界 deferred Vec 或饿死查询。
+                for _ in 0..16 {
+                    if let Ok(next) = commands.try_recv() {
+                        if let Some(existing) = work.iter_mut().rev().find(|old| {
+                            matches!(
+                                (&**old, &next),
+                                (Command::Volume(_), Command::Volume(_))
+                                    | (Command::Brightness(_, _), Command::Brightness(_, _))
+                            )
+                        }) {
+                            *existing = next;
+                        } else {
+                            work.push(next);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let mut stopping = false;
+                for command in work {
+                    match command {
+                        Command::Stop => {
+                            stopping = true;
+                            break;
+                        }
+                        Command::Refresh { .. } => {}
+                        command => {
+                            hardware |= matches!(command, Command::Wifi(_) | Command::Bluetooth(_));
+                            brightness |= matches!(command, Command::Brightness(_, _));
+                            if matches!(command, Command::Media(_)) {
+                                artwork = MediaCache::default();
+                            }
+                            if let Err(error) = execute(command) {
+                                let _ = events.send(Event::Error(error.to_string()));
+                            }
+                        }
+                    }
+                }
+                if stopping {
+                    break;
+                }
+                if !visible.load(Ordering::Acquire) {
+                    snapshot = Snapshot::default();
+                    artwork = MediaCache::default();
+                    counters = Counters::default();
+                    last_hardware = Instant::now() - Duration::from_secs(60);
+                    continue;
+                }
+                let current = target.load(Ordering::Acquire);
+                hardware |= last_hardware.elapsed() >= Duration::from_secs(10)
+                    || snapshot.brightness_monitor != current;
+                let next = query(
+                    current,
+                    true,
+                    &mut counters,
+                    hardware,
+                    brightness || hardware,
+                    &snapshot,
+                    &mut artwork,
+                );
+                if hardware {
+                    last_hardware = Instant::now();
+                }
+                if visible.load(Ordering::Acquire)
+                    && current == target.load(Ordering::Acquire)
+                    && snapshot != next
+                {
+                    snapshot = next;
+                    if events
+                        .send(Event::Snapshot(Box::new(snapshot.clone())))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
             unsafe {
@@ -146,12 +192,25 @@ impl Backend {
             tx,
             rx,
             worker: Some(worker),
+            active,
+            monitor,
         }
     }
     pub fn send(&self, command: Command) -> bool {
+        if let Command::Refresh { monitor, panel } = &command {
+            // 控制状态独立于有界队列：队列满时也不能丢失“关闭面板”。
+            self.monitor.store(*monitor, Ordering::Release);
+            self.active.store(*panel, Ordering::Release);
+        }
         self.tx.try_send(command).is_ok()
     }
 }
+#[derive(Default)]
+struct MediaCache {
+    key: String,
+    image: Option<super::icons::Bitmap>,
+}
+
 impl Drop for Backend {
     fn drop(&mut self) {
         // 通道有界；正常退出停止新请求。硬件调用卡住时不能阻塞界面退出。
@@ -171,6 +230,7 @@ fn radios(kind: RadioKind) -> Result<Vec<Radio>> {
     Ok(Radio::GetRadiosAsync()?
         .join()?
         .into_iter()
+        .take(64)
         .filter(|r| r.Kind().ok() == Some(kind))
         .collect())
 }
@@ -240,20 +300,36 @@ fn execute(command: Command) -> Result<()> {
     }
 }
 
-fn query(monitor: isize, panel: bool, counters: &mut Counters) -> Snapshot {
+fn query(
+    monitor: isize,
+    panel: bool,
+    counters: &mut Counters,
+    hardware: bool,
+    brightness: bool,
+    previous: &Snapshot,
+    artwork: &mut MediaCache,
+) -> Snapshot {
+    // 只沿用低频硬件字段；快速 API 失败时必须回到未知，不能把旧音量/电量冒充当前值。
     let mut s = Snapshot {
-        wifi: radio_state(RadioKind::WiFi),
-        bluetooth: radio_state(RadioKind::Bluetooth),
+        wifi: previous.wifi,
+        wifi_detail: previous.wifi_detail.clone(),
+        bluetooth: previous.bluetooth,
+        bluetooth_detail: previous.bluetooth_detail.clone(),
+        brightness: previous.brightness,
         ..Default::default()
     };
-    s.wifi_detail = wifi_connection().unwrap_or_else(|| {
-        if s.wifi == Some(false) {
-            "已关闭".into()
-        } else {
-            "未连接／SSID 信息不可用".into()
-        }
-    });
-    s.bluetooth_detail = bluetooth_devices().unwrap_or_else(|| "设备状态不可用".into());
+    if hardware {
+        s.wifi = radio_state(RadioKind::WiFi);
+        s.bluetooth = radio_state(RadioKind::Bluetooth);
+        s.wifi_detail = wifi_connection().unwrap_or_else(|| {
+            if s.wifi == Some(false) {
+                "已关闭".into()
+            } else {
+                "未连接／SSID 信息不可用".into()
+            }
+        });
+        s.bluetooth_detail = bluetooth_devices().unwrap_or_else(|| "设备状态不可用".into());
+    }
     unsafe {
         if let Ok(endpoint) = volume() {
             s.volume = endpoint.GetMasterVolumeLevelScalar().ok();
@@ -322,7 +398,16 @@ fn query(monitor: isize, panel: bool, counters: &mut Counters) -> Snapshot {
     (s.download, s.upload) = counters.sample();
     if panel {
         s.brightness_monitor = monitor;
-        s.brightness = query_brightness(HMONITOR(monitor as *mut _));
+        if brightness {
+            s.brightness = query_brightness(HMONITOR(monitor as *mut _));
+        }
+        s.media_available = false;
+        s.media_art = None;
+        s.media_title.clear();
+        s.media_source.clear();
+        s.media_position = 0.;
+        s.media_duration = 0.;
+        s.media_playing = false;
         if let Ok(session) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
             .and_then(|o| o.join())
             .and_then(|m| m.GetCurrentSession())
@@ -338,7 +423,18 @@ fn query(monitor: isize, panel: bool, counters: &mut Counters) -> Snapshot {
             }
             if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|o| o.join()) {
                 s.media_title = props.Title().map(|t| t.to_string()).unwrap_or_default();
-                s.media_art = props.Thumbnail().and_then(super::icons::stream_image).ok();
+                let key = format!(
+                    "{}\0{}\0{}\0{}",
+                    s.media_source,
+                    s.media_title,
+                    props.Artist().unwrap_or_default(),
+                    props.AlbumTitle().unwrap_or_default()
+                );
+                if artwork.key != key || artwork.image.is_none() && hardware {
+                    artwork.key = key;
+                    artwork.image = props.Thumbnail().and_then(super::icons::stream_image).ok();
+                }
+                s.media_art = artwork.image.clone();
             }
             if let Ok(timeline) = session.GetTimelineProperties() {
                 let start = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
@@ -349,6 +445,9 @@ fn query(monitor: isize, panel: bool, counters: &mut Counters) -> Snapshot {
                     as f32
                     / 10_000_000.;
             }
+        }
+        if !s.media_available {
+            *artwork = MediaCache::default();
         }
     }
     s
@@ -428,7 +527,7 @@ fn bluetooth_devices() -> Option<String> {
     .and_then(|query| DeviceInformation::FindAllAsyncAqsFilter(&query))
     .and_then(|operation| operation.join());
     if let Ok(devices) = ble {
-        for device in devices {
+        for device in devices.into_iter().take(64) {
             if let Ok(name) = device.Name() {
                 names.push(name.to_string());
             }
@@ -446,7 +545,7 @@ fn bluetooth_devices() -> Option<String> {
         };
         if let Ok(search) = BluetoothFindFirstDevice(&params, &mut device) {
             loop {
-                if device.fConnected.as_bool() {
+                if device.fConnected.as_bool() && names.len() < 64 {
                     let len = device
                         .szName
                         .iter()
@@ -454,7 +553,7 @@ fn bluetooth_devices() -> Option<String> {
                         .unwrap_or(device.szName.len());
                     names.push(String::from_utf16_lossy(&device.szName[..len]));
                 }
-                if BluetoothFindNextDevice(search, &mut device).is_err() {
+                if names.len() >= 64 || BluetoothFindNextDevice(search, &mut device).is_err() {
                     break;
                 }
             }
@@ -504,6 +603,9 @@ impl Counters {
                     up += row.OutOctets.saturating_sub(*old_out);
                 }
                 next.insert(row.InterfaceIndex, (row.InOctets, row.OutOctets));
+                if next.len() >= 256 {
+                    break;
+                }
             }
             FreeMibTable(table as *const _);
             self.previous = next;
@@ -742,3 +844,8 @@ fn wmi_brightness(monitor: HMONITOR, set: Option<f32>) -> Result<f32> {
 // 编号：1：新增
 // 主要修改内容：实现异步系统控制、Wi-Fi/蓝牙、Core Audio、SMTC、WMI/DDC、真实电池/网络/省电状态。
 // 修改目的：提供全部面板功能，不使用虚构数据或电源计划替代系统省电模式；硬件调用不阻塞 UI。
+
+// 编号：2：修改
+// 主要修改内容：隐藏时 recv 无限阻塞且关闭指令不丢失；仅可见面板 2 秒采样，重硬件查询 10 秒，封面按曲目缓存。
+// 修改目的：移除关闭后的线程唤醒和查询，避免重复 WMI/DDC/蓝牙扫描及大图片解码。
+// 完成后简述：工作/结果通道与单批命令均有上限，过期监视器结果不发布；产品控制行为保持不变。

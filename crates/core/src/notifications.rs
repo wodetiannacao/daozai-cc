@@ -30,7 +30,9 @@ pub struct NotificationQueue {
 }
 impl NotificationQueue {
     /// 第一次快照仅建立基线；不重放历史，不因本地卡片消失删除系统通知。
-    pub fn snapshot(&mut self, notices: Vec<Notice>) {
+    pub fn snapshot(&mut self, mut notices: Vec<Notice>) {
+        notices.sort_by_key(|n| std::cmp::Reverse(n.created));
+        notices.truncate(256);
         let fresh: HashMap<_, _> = notices.into_iter().map(|n| (n.key(), n)).collect();
         if self.initialized {
             let mut added: Vec<_> = fresh
@@ -79,6 +81,7 @@ impl NotificationQueue {
             }
         }
         self.visible.retain(|b| b.remaining_ms > 0);
+        let capacity = capacity.min(5);
         self.visible.truncate(capacity);
         while self.visible.len() < capacity {
             let Some(notice) = self.pending.pop_front() else {
@@ -90,6 +93,22 @@ impl NotificationQueue {
                 remaining_ms: duration_ms,
             });
         }
+        self.queued_at
+            .retain(|key, _| self.pending.iter().any(|n| &n.key() == key));
+    }
+    /// 无工作返回 None；悬停唯一一张卡片时无需继续唤醒。
+    pub fn next_deadline_ms(&self, hovered: Option<usize>) -> Option<u64> {
+        self.visible
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != hovered)
+            .map(|(_, banner)| banner.remaining_ms.max(1))
+            .chain(self.queued_at.values().map(|at| {
+                30_001u64
+                    .saturating_sub(self.clock_ms.saturating_sub(*at))
+                    .max(1)
+            }))
+            .min()
     }
     pub fn dismiss(&mut self, index: usize) {
         if index < self.visible.len() {
@@ -160,8 +179,32 @@ mod tests {
         q.snapshot(vec![n(1)]);
         assert!(q.pending.is_empty());
     }
+    #[test]
+    fn deadlines_sleep_when_empty_or_hovered_and_lists_have_caps() {
+        let mut q = NotificationQueue::default();
+        assert_eq!(q.next_deadline_ms(None), None);
+        q.snapshot(vec![]);
+        q.snapshot(vec![n(1)]);
+        q.tick(0, None, 5000, 3);
+        assert_eq!(q.next_deadline_ms(None), Some(5000));
+        assert_eq!(q.next_deadline_ms(Some(0)), None);
+        q.tick(2000, None, 5000, 3);
+        assert_eq!(q.next_deadline_ms(None), Some(3000));
+        q.snapshot((1..2000).map(n).collect());
+        q.tick(0, None, 5000, 999);
+        assert!(q.known.len() <= 256);
+        assert!(q.pending.len() <= 64);
+        assert!(q.visible.len() <= 5);
+        q.tick(40_000, None, 5000, 0);
+        assert!(q.queued_at.is_empty());
+    }
 }
 
 // 编号：1：新增
 // 主要修改内容：实现通知基线、去重、更新、移除、有界队列和悬停计时。
 // 修改目的：防止历史重放、无限积压及本地关闭误删系统通知。
+
+// 编号：2：修改
+// 主要修改内容：限制快照 256 条和可见 5 张，提供下一到期时间并及时清理过期索引。
+// 修改目的：通知按到期事件唤醒，不靠高频 tick，同时约束长期内存。
+// 完成后简述：空队列和纯悬停状态无需定时器，上限和计时由 Linux 测试覆盖。

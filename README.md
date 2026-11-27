@@ -16,6 +16,8 @@
 
 完整功能路径已经实现，Linux Windows-target 类型检查和核心逻辑测试见 [验证记录](docs/VALIDATION.md)。本开发环境没有 Windows、岛仔和真实系统通知，**不代表 Windows 运行验收通过**；安装、通知授权、玻璃效果、硬件和兼容抑制需要按 [Windows 验收步骤](docs/WINDOWS-ACCEPTANCE.md)实测。
 
+常驻路径使用事件唤醒，面板关闭停止后台系统采样，隐藏浮层释放交换链；具体间隔、缓存上限和待执行的 Windows 测量见 [资源占用说明](docs/PERFORMANCE.md)。当前没有 Windows 占用实测，不能承诺具体 CPU/内存数值。
+
 原生 toast 自动抑制为兼容模式，默认关闭：必须通知监听正常、本机测试通过、显式开启且 OS build/补丁/语言/程序版本资格匹配才运行。无法识别的横幅放行；不保证零闪现或所有版本可用。省电卡片读取真实状态，点击打开 Windows 设置，不切换电源计划。
 
 ## 构建与安装
@@ -24,7 +26,7 @@ Linux 检查：
 
 ```sh
 rustup target add x86_64-pc-windows-msvc
-cargo test --locked -p daozai-cc-core
+cargo test --locked
 cargo check --locked --target x86_64-pc-windows-msvc --all-targets
 ```
 
@@ -78,3 +80,5 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools 和 Windows S
 - `design.html`：效果图源稿
 
 <!-- 编号：1：修改；主要修改内容：更新完整实现、构建/安装、使用方法和能力边界；修改目的：区分编译证明与 Windows 实机验收。 -->
+
+<!-- 编号：2：修改；主要修改内容：增加资源占用说明入口并使用完整 workspace 测试命令；修改目的：公开事件驱动和实测边界；完成后简述：保留产品功能和安装方案。 -->

@@ -5,6 +5,7 @@
 | `crates/core/src/config.rs` | TOML、默认值、配置校验、热键、路径规则 |
 | `crates/core/src/model.rs` | 应用/窗口数据、AUMID/EXE 聚合后的 MRU 排序 |
 | `crates/core/src/layout.rs` | DIP/像素换算、尾巴折叠、工作区约束、通知排布 |
+| `crates/core/src/cache.rs`、`runtime.rs` | 双预算 LRU、可停止条件变量信号 |
 | `crates/core/src/notifications.rs` | 基线、去重、更新、移除、队列和计时 |
 | `crates/app/src/platform/desktop.rs` | 岛发现、WinEvent、可见性、窗口枚举和前台切换 |
 | `crates/app/src/platform/system.rs` | 系统控制工作线程、硬件/媒体/网络状态 |
@@ -12,6 +13,7 @@
 | `crates/app/src/platform/notification.rs` | 监听工作线程、UI 授权、测试通知、严格 toast 识别/资格 |
 | `crates/app/src/platform/graphics.rs` | DirectComposition 交换链、Direct2D/DirectWrite、DWM 回退 |
 | `crates/app/src/platform/settings.rs` | 原生设置控件、滚动和 DPI 布局 |
+| `crates/app/src/platform/wake.rs`、`mouse.rs` | 有界结果消息唤醒、热区鼠标事件 |
 | `crates/app/src/platform/ui.rs` | 消息循环、窗口生命周期、绘制/命中、状态协调 |
 | `crates/app/src/platform/store.rs` | 用户目录、原子配置写入、限量日志 |
 | `packaging/`、`.github/workflows/` | manifest、资源、MSIX、签名和构建产物 |
@@ -20,9 +22,9 @@
 
 WndProc 不借用 Controller。原生控件同步发送的 WM_COMMAND、WM_CLOSE、DPI/大小/滚动/锁屏消息转为队列事件，在外层循环处理，避免 SetWindowPos、控件和模态系统界面的同步消息造成 Rust 可变借用重入。DPI 建议矩形在原消息有效期内复制/应用，不把临时 RECT 指针传到下一轮。
 
-窗口事件回调只向消息窗口投递句柄和事件类型，岛跟随在主线程执行；应用扫描合并刷新，并辅以低频校验。附属入口由单个窗口绘制，跟随时小点和图标不会分别移动。只读取岛和应用窗口；SetWindowPos 只用于自己的 Surface、设置和控件。
+窗口事件回调向最多 128 条的事件缓冲合并句柄/类型，再向消息窗口投递一次唤醒；岛位置事件按 PID/目标 HWND 过滤。岛跟随在主线程执行；应用扫描按事件合并（最短 100ms），岛缓存状态每 5 秒校验，完整查找/应用枚举每 30 秒兜底，未变化不重绘。附属入口由单个窗口绘制，跟随时小点和图标不会分别移动。只读取岛和应用窗口；SetWindowPos 只用于自己的 Surface、设置和控件。
 
-系统控制每次按需刷新，面板关闭后不持续查询亮度和媒体。滑块请求合并并限频；显示器切换后重新发送监视器目标。内屏 WMI 按设备实例名匹配，不用第一个亮度实例冒充当前显示器。外屏物理监视器句柄在作用域结束销毁。
+系统控制线程在面板关闭时无限阻塞，可见时以 2 秒采样状态、10 秒更新较慢硬件（操作/跨屏立即刷新）。通知以变更事件和条件变量唤醒，正常每 30 秒校验，事件不可用时 5 秒兜底，暂停时无限阻塞。后台结果通过有界通道及合并的 WM_APP 唤醒 UI，不靠短周期 UI tick。滑块请求合并并限频；显示器切换后重新发送监视器目标。内屏 WMI 按设备实例名匹配，不用第一个亮度实例冒充当前显示器。外屏物理监视器句柄在作用域结束销毁。
 
 自动抑制的运行条件为：用户启用通知和抑制、当前系统指纹资格匹配、监听健康、当前有可显示卡片、最近读取到新通知，且目标通过完整识别。测试阶段只临时放行本次唯一测试的识别路径，期限 20 秒。使用 ShowWindowAsync 后下一轮验证可见性，不能把“已排队”当成“已隐藏”。没有移动、cloaking 或系统通知记录删除。
 
@@ -38,3 +40,7 @@ Linux 核心测试不链接 Windows API；Windows-target 检查真实编译平�
 - [GlobalSystemMediaTransportControlsSessionManager](https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssessionmanager)：仅控制发布给系统的媒体会话。
 
 <!-- 编号：1：新增；主要修改内容：记录模块、线程、消息、系统控制和抑制边界；修改目的：便于后续开发和实机问题定位。 -->
+
+渲染资源在可见 WM_PAINT 惰性创建，隐藏后解绑并释放交换链；全部自绘浮层隐藏时 Trim 并释放共享设备。图标、字体和纹理缓存有硬上限，媒体/图标像素以 Arc 共享，没有持续动画或每帧调度。完整间隔、缓存预算和实测步骤见 [PERFORMANCE.md](PERFORMANCE.md)。
+
+<!-- 编号：2：修改；主要修改内容：记录事件合并、后台阻塞及按需图形生命周期；修改目的：与降占用实现保持一致；完成后简述：线程与模块边界保持不变。 -->

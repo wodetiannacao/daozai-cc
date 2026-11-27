@@ -2,14 +2,15 @@ use super::{
     desktop,
     icons::{Bitmap, stream_image},
     util::*,
+    wake::{Sender, Wake},
 };
-use daozai_cc_core::{config::Notifications, notifications::Notice};
+use daozai_cc_core::{cache::Cache, config::Notifications, notifications::Notice, runtime::Signal};
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::Receiver,
     },
     thread,
     time::{Duration, Instant},
@@ -32,10 +33,12 @@ use windows::{
 pub const TEST_TITLE: &str = "岛仔通知兼容测试";
 pub enum Event {
     State {
+        epoch: u64,
         healthy: bool,
         message: String,
     },
     Snapshot {
+        epoch: u64,
         notices: Vec<Notice>,
         logos: HashMap<String, Bitmap>,
     },
@@ -43,32 +46,40 @@ pub enum Event {
 }
 pub struct Feed {
     pub rx: Receiver<Event>,
-    pub events: SyncSender<Event>,
-    stop: Arc<AtomicBool>,
+    pub events: Sender<Event>,
+    signal: Arc<Signal>,
+    generation: Arc<AtomicU64>,
     paused: Arc<AtomicBool>,
+    wanted_logos: Arc<Mutex<Vec<String>>>,
 }
 impl Feed {
-    pub fn start() -> Self {
-        let (events, rx) = mpsc::sync_channel(8);
-        let stop = Arc::new(AtomicBool::new(false));
+    pub fn start(wake: Wake, initially_paused: bool) -> Self {
+        let (events, rx) = Sender::channel(4, wake);
+        let signal = Arc::new(Signal::default());
         let tx = events.clone();
-        let stopping = stop.clone();
-        let paused = Arc::new(AtomicBool::new(false));
+        let changed = signal.clone();
+        let paused = Arc::new(AtomicBool::new(initially_paused));
         let pausing = paused.clone();
+        let generation = Arc::new(AtomicU64::new(0));
+        let worker_generation = generation.clone();
+        let wanted_logos = Arc::new(Mutex::new(Vec::new()));
+        let worker_wanted = wanted_logos.clone();
         thread::spawn(move || {
             if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
-                let _ = tx.try_send(Event::State {
+                let _ = tx.send(Event::State {
+                    epoch: worker_generation.load(Ordering::Acquire),
                     healthy: false,
                     message: "通知线程初始化失败".into(),
                 });
                 return;
             }
             let listener = match UserNotificationListener::Current() {
-                Ok(l) => l,
-                Err(e) => {
-                    let _ = tx.try_send(Event::State {
+                Ok(listener) => listener,
+                Err(error) => {
+                    let _ = tx.send(Event::State {
+                        epoch: worker_generation.load(Ordering::Acquire),
                         healthy: false,
-                        message: format!("通知监听不可用，请通过 MSIX 安装并授权：{e}"),
+                        message: format!("通知监听不可用，请通过 MSIX 安装并授权：{error}"),
                     });
                     unsafe {
                         RoUninitialize();
@@ -76,54 +87,107 @@ impl Feed {
                     return;
                 }
             };
-            let dirty = Arc::new(AtomicBool::new(true));
-            let event_dirty = dirty.clone();
+            let event_signal = changed.clone();
+            let event_paused = pausing.clone();
             let token = listener
                 .NotificationChanged(&TypedEventHandler::new(move |_, _| {
-                    event_dirty.store(true, Ordering::Relaxed);
+                    if !event_paused.load(Ordering::Acquire) {
+                        event_signal.notify();
+                    }
                     Ok(())
                 }))
                 .ok();
-            let mut last = Instant::now() - Duration::from_secs(5);
+            let fallback = Duration::from_secs(if token.is_some() { 30 } else { 5 });
             let mut previous = String::new();
-            let mut logo_cache = HashMap::new();
-            while !stopping.load(Ordering::Relaxed) {
-                if pausing.load(Ordering::Relaxed) {
+            let mut last_snapshot = None;
+            let mut logo_cache = Cache::new(32, 512 * 1024);
+            let mut epoch = worker_generation.load(Ordering::Acquire);
+            let mut first = true;
+            loop {
+                if !first
+                    && !changed.wait(if pausing.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        Some(fallback)
+                    })
+                {
+                    break;
+                }
+                first = false;
+                let current = worker_generation.load(Ordering::Acquire);
+                if current != epoch {
+                    epoch = current;
                     previous.clear();
-                    dirty.store(true, Ordering::Relaxed);
-                    thread::sleep(Duration::from_millis(100));
+                    last_snapshot = None;
+                }
+                if pausing.load(Ordering::Acquire) {
+                    previous.clear();
+                    last_snapshot = None;
+                    logo_cache.clear();
                     continue;
                 }
-                if dirty.swap(false, Ordering::Relaxed) || last.elapsed() >= Duration::from_secs(1)
+                let wanted = worker_wanted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let mut logos_changed = false;
+                let fresh = read(&listener, &mut logo_cache, &wanted, &mut logos_changed);
+                if epoch != worker_generation.load(Ordering::Acquire)
+                    || pausing.load(Ordering::Acquire)
                 {
-                    last = Instant::now();
-                    match read(&listener, &mut logo_cache) {
-                        Ok(notices) => {
-                            if previous != "已授权，通知监听正常" {
-                                previous = "已授权，通知监听正常".into();
-                                let _ = tx.try_send(Event::State {
+                    continue;
+                }
+                match fresh {
+                    Ok(notices) => {
+                        if previous != "已授权，通知监听正常" {
+                            previous = "已授权，通知监听正常".into();
+                            if tx
+                                .send(Event::State {
+                                    epoch,
                                     healthy: true,
                                     message: previous.clone(),
-                                });
+                                })
+                                .is_err()
+                            {
+                                break;
                             }
-                            let _ = tx.try_send(Event::Snapshot {
-                                notices,
-                                logos: logo_cache.clone(),
-                            });
                         }
-                        Err(e) => {
-                            let message = format!("通知未授权或读取失败：{e}");
-                            if previous != message {
-                                previous = message.clone();
-                                let _ = tx.try_send(Event::State {
+                        if logos_changed || last_snapshot.as_ref() != Some(&notices) {
+                            last_snapshot = Some(notices.clone());
+                            let logos = logo_cache
+                                .entries()
+                                .map(|(key, image)| (key.clone(), image.clone()))
+                                .collect();
+                            if tx
+                                .send(Event::Snapshot {
+                                    epoch,
+                                    notices,
+                                    logos,
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        last_snapshot = None;
+                        let message = format!("通知未授权或读取失败：{error}");
+                        if previous != message {
+                            previous = message.clone();
+                            if tx
+                                .send(Event::State {
+                                    epoch,
                                     healthy: false,
                                     message,
-                                });
+                                })
+                                .is_err()
+                            {
+                                break;
                             }
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(100));
             }
             if let Some(token) = token {
                 let _ = listener.RemoveNotificationChanged(token);
@@ -136,14 +200,17 @@ impl Feed {
         Self {
             rx,
             events,
-            stop,
+            signal,
+            generation,
             paused,
+            wanted_logos,
         }
     }
     /// 必须从当前前台 UI/STA 调用；完成回调只传普通字符串，不阻塞消息循环。
     pub fn request_access(&self) -> Result<()> {
         Package::Current()?;
         let tx = self.events.clone();
+        let signal = self.signal.clone();
         UserNotificationListener::Current()?
             .RequestAccessAsync()?
             .when(move |result| {
@@ -155,21 +222,50 @@ impl Feed {
                     Err(e) => format!("通知授权失败：{e}"),
                 };
                 let _ = tx.try_send(Event::Access(text));
+                signal.notify();
             })
     }
+    pub fn request_logos(&self, mut ids: Vec<String>) {
+        ids.truncate(5);
+        ids.sort();
+        ids.dedup();
+        let mut wanted = self.wanted_logos.lock().unwrap_or_else(|e| e.into_inner());
+        if *wanted != ids {
+            let fetch = !ids.is_empty();
+            *wanted = ids;
+            if fetch {
+                self.signal.notify();
+            }
+        }
+    }
+    pub fn epoch(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
     pub fn pause(&self, paused: bool) {
-        self.paused.store(paused, Ordering::Relaxed);
+        if self.paused.swap(paused, Ordering::AcqRel) == paused {
+            return;
+        }
+        if paused {
+            self.wanted_logos
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.signal.notify();
     }
 }
 impl Drop for Feed {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.signal.stop();
     }
 }
 
 fn read(
     listener: &UserNotificationListener,
-    logos: &mut HashMap<String, Bitmap>,
+    logos: &mut Cache<String, Bitmap>,
+    wanted: &[String],
+    changed: &mut bool,
 ) -> Result<Vec<Notice>> {
     if listener.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
         return Err(Error::new(E_ACCESSDENIED, "请在设置中点击“通知授权”"));
@@ -178,9 +274,32 @@ fn read(
         .GetNotificationsAsync(NotificationKinds::Toast)?
         .join()?;
     let mut result = Vec::new();
-    for notification in list {
+    // 系统快照顺序未约定；有界最小堆挑出最新 256 条，不能只看前 N 条而遗漏新消息。
+    // OS 返回的 IVectorView 由 Windows 管理，本地不复制完整历史或预读全部正文/图标。
+    let mut selected = std::collections::BinaryHeap::with_capacity(256);
+    for index in 0..list.Size()? {
+        let Ok(notification) = list.GetAt(index) else {
+            continue;
+        };
+        let entry = std::cmp::Reverse((
+            notification
+                .CreationTime()
+                .map(|t| t.UniversalTime)
+                .unwrap_or(0),
+            index,
+        ));
+        if selected.len() < 256 {
+            selected.push(entry);
+        } else if selected.peek().is_some_and(|oldest| entry.0 > oldest.0) {
+            selected.pop();
+            selected.push(entry);
+        }
+    }
+    for std::cmp::Reverse((_, index)) in selected {
         // 单条不完整或已被系统移除的通知不能拖垮整个监听服务。
-        if let Ok(notice) = read_notice(notification, logos) {
+        if let Ok(notification) = list.GetAt(index)
+            && let Ok(notice) = read_notice(notification, logos, wanted, changed)
+        {
             result.push(notice);
         }
     }
@@ -191,7 +310,9 @@ fn read(
 
 fn read_notice(
     notification: UserNotification,
-    logos: &mut HashMap<String, Bitmap>,
+    logos: &mut Cache<String, Bitmap>,
+    wanted: &[String],
+    changed: &mut bool,
 ) -> Result<Notice> {
     let info = notification.AppInfo()?;
     let id = info.AppUserModelId()?.to_string();
@@ -203,23 +324,26 @@ fn read_notice(
     let texts: Vec<_> = binding
         .GetTextElements()?
         .into_iter()
+        .take(8)
         .filter_map(|t| t.Text().ok())
-        .map(|t| t.to_string())
+        .map(|t| t.to_string().chars().take(1000).collect::<String>())
         .filter(|s| !s.is_empty())
         .collect();
     if texts.is_empty() {
         return Err(Error::new(E_FAIL, "此通知没有可显示文本"));
     }
-    if !logos.contains_key(&id)
-        && logos.len() < 128
-        && let Ok(bitmap) = display
+    if wanted.contains(&id) && logos.get(&id).is_none() {
+        *changed = true;
+        let image = display
             .GetLogo(Size {
                 Width: 48.,
                 Height: 48.,
             })
             .and_then(stream_image)
-    {
-        logos.insert(id.clone(), bitmap);
+            .map(|image| image.fit(48))
+            .unwrap_or_default();
+        let bytes = image.bgra.len();
+        logos.insert(id.clone(), image, bytes);
     }
     Ok(Notice {
         id: notification.Id()?,
@@ -291,7 +415,7 @@ pub fn environment() -> Option<String> {
             return None;
         }
         Some(format!(
-            "{build}.{ubr}:{language:04x}:{}:toast-v1",
+            "{build}.{ubr}:{language:04x}:{}:toast-v2-events",
             env!("CARGO_PKG_VERSION")
         ))
     }
@@ -349,6 +473,9 @@ impl Suppressor {
         }
         Ok(())
     }
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
     pub fn candidate(&mut self, window: HWND) {
         if self.pending.len() < 32 && is_toast(window) {
             self.pending.insert(window.0 as isize, Instant::now());
@@ -390,7 +517,9 @@ impl Suppressor {
                 GetWindowThreadProcessId(handle, Some(&mut pid));
                 if ShowWindowAsync(handle, SW_HIDE).as_bool() {
                     // ShowWindowAsync 返回仅表示请求已排队；下次 tick 验证真正隐藏后再计为通过。
-                    self.hidden.entry(*window).or_insert((pid, Instant::now()));
+                    if self.hidden.len() < 32 {
+                        self.hidden.entry(*window).or_insert((pid, Instant::now()));
+                    }
                     return true;
                 }
             }
@@ -475,3 +604,8 @@ fn is_toast(window: HWND) -> bool {
 // 编号：1：新增
 // 主要修改内容：实现 UserNotificationListener、前台异步授权、测试 toast、系统指纹资格及保守横幅抑制。
 // 修改目的：默认不修改 Shell；只在监听健康、显式开关及本机验证通过后尝试隐藏，失败自动降级。
+
+// 编号：2：修改
+// 主要修改内容：通知变更由条件变量直接唤醒，暂停无限阻塞；30 秒健康校验/5 秒事件不可用兜底，快照仅变化时发布。
+// 修改目的：移除 100ms 空转和每秒全量复制，限制通知/图标/抑制记录内存。
+// 完成后简述：暂停代次过滤旧结果；只处理最多 256 条正文，32 项/512KiB 共享像素缓存，抑制仍保留资格门控。

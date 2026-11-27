@@ -3,12 +3,14 @@
 mod desktop;
 mod graphics;
 mod icons;
+mod mouse;
 mod notification;
 mod settings;
 mod store;
 mod system;
 mod ui;
 mod util;
+mod wake;
 
 pub use ui::run;
 pub use util::fatal;
@@ -16,3 +18,8 @@ pub use util::fatal;
 // 编号：1：新增
 // 主要修改内容：隔离 Windows FFI、界面及平台服务。
 // 修改目的：明确 unsafe 边界并避免在系统回调内执行 UI 业务。
+
+// 编号：2：修改
+// 主要修改内容：接入合并的工作结果消息唤醒。
+// 修改目的：让 UI 仅在真实事件到达时处理后台结果。
+// 完成后简述：保留原模块边界，不引入额外运行时。

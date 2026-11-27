@@ -1,6 +1,6 @@
 use super::util::*;
 use daozai_cc_core::config::{Config, NotificationPosition};
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap};
 use windows::{
     Win32::{
         Foundation::*,
@@ -48,6 +48,7 @@ pub struct Settings {
     dpi: u32,
     scroll: i32,
     pub candidates: Vec<isize>,
+    status_text: RefCell<String>,
 }
 impl Settings {
     pub fn new(instance: HINSTANCE, config: &Config) -> Result<Self> {
@@ -74,6 +75,7 @@ impl Settings {
                 dpi,
                 scroll: 0,
                 candidates: Vec::new(),
+                status_text: RefCell::new(String::new()),
             };
             result.label(400, "运行中图标个数（1～10）", 20, 16, 280, 22)?;
             result.edit(COUNT, &config.apps.visible_count.to_string(), 20, 42, 120)?;
@@ -318,6 +320,10 @@ impl Settings {
         Ok(c)
     }
     pub fn status(&self, text: &str) {
+        if self.status_text.borrow().as_str() == text {
+            return;
+        }
+        *self.status_text.borrow_mut() = text.into();
         unsafe {
             let _ = SetWindowTextW(self.control(STATUS), PCWSTR(wide(text).as_ptr()));
         }
@@ -457,3 +463,8 @@ impl Drop for Settings {
 // 编号：1：新增
 // 主要修改内容：实现中文原生设置、配置校验、权限/兼容测试入口、候选窗口选择及 DPI 滚动布局。
 // 修改目的：所有主要参数可持久化，不要求用户手动改源码；长页面在小屏仍可操作。
+
+// 编号：2：修改
+// 主要修改内容：设置状态文字仅变化时发送 WM_SETTEXT。
+// 修改目的：低频校验不再让静态设置控件重复失效重绘。
+// 完成后简述：保持所有设置行为，仅跳过相同内容。

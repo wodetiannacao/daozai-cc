@@ -10,12 +10,10 @@ repository.workspace = true
 default = []
 embed-manifest = []
 
-[dependencies]
+[target.'cfg(windows)'.dependencies]
 daozai-cc-core = { path = "../core" }
-serde.workspace = true
 toml.workspace = true
 
-[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Foundation", "Foundation_Collections", "ApplicationModel",
     "Storage", "Storage_Search", "Storage_Streams", "Data_Xml_Dom", "UI_Notifications", "UI_Notifications_Management",
@@ -44,3 +42,8 @@ windows-future = "0.3"
 # 编号：1：新增
 # 主要修改内容：配置原生 Windows UI、系统控制和 WinRT 通知依赖。
 # 修改目的：直接检查实际 Windows 后端，同时允许 Linux 测试核心。
+
+# 编号：2：修改
+# 主要修改内容：平台依赖仅对 Windows 编译，移除未直接使用的 serde。
+# 修改目的：Linux 测试不编译无用平台入口依赖，保留核心 workspace 测试。
+# 完成后简述：没有新增外部依赖或运行时。

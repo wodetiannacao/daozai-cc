@@ -6,7 +6,10 @@ use daozai_cc_core::{
 };
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicIsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicIsize, Ordering},
+    },
 };
 use windows::{
     Win32::{
@@ -21,7 +24,21 @@ use windows::{
 
 pub const DIRTY_MESSAGE: u32 = WM_APP + 10;
 static SINK: AtomicIsize = AtomicIsize::new(0);
-pub struct Hooks(Vec<HWINEVENTHOOK>);
+static POSTED: AtomicBool = AtomicBool::new(false);
+static ISLAND: AtomicIsize = AtomicIsize::new(0);
+static PENDING: Mutex<(Vec<(u32, isize)>, bool)> = Mutex::new((Vec::new(), false));
+pub fn take_events() -> (Vec<(u32, isize)>, bool) {
+    // 先清除合并标志；并发到达的事件会再发消息，不能丢失唤醒。
+    POSTED.store(false, Ordering::Release);
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *pending)
+}
+pub struct Hooks {
+    global: Vec<HWINEVENTHOOK>,
+    location: Option<HWINEVENTHOOK>,
+    pid: u32,
+}
+
 impl Hooks {
     pub fn new(sink: HWND) -> Self {
         SINK.store(sink.0 as isize, Ordering::Relaxed);
@@ -29,7 +46,8 @@ impl Hooks {
         for (start, end) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-            (EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
+            (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
             let hook = unsafe {
@@ -47,13 +65,53 @@ impl Hooks {
                 hooks.push(hook);
             }
         }
-        Self(hooks)
+        Self {
+            global: hooks,
+            location: None,
+            pid: 0,
+        }
+    }
+}
+impl Hooks {
+    pub fn watch_island(&mut self, window: Option<isize>, pid: u32) {
+        ISLAND.store(window.unwrap_or(0), Ordering::Release);
+        if self.pid == pid {
+            return;
+        }
+        if let Some(hook) = self.location.take() {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        self.pid = pid;
+        if pid != 0 {
+            let hook = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    None,
+                    Some(event),
+                    pid,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if !hook.is_invalid() {
+                self.location = Some(hook);
+            }
+        }
     }
 }
 impl Drop for Hooks {
     fn drop(&mut self) {
         SINK.store(0, Ordering::Relaxed);
-        for hook in &self.0 {
+        ISLAND.store(0, Ordering::Release);
+        if let Some(hook) = self.location.take() {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        for hook in &self.global {
             unsafe {
                 let _ = UnhookWinEvent(*hook);
             }
@@ -91,14 +149,32 @@ unsafe extern "system" fn event(
     ) {
         return;
     }
+    if event == EVENT_OBJECT_LOCATIONCHANGE && window.0 as isize != ISLAND.load(Ordering::Acquire) {
+        return;
+    }
+    if event != EVENT_SYSTEM_FOREGROUND
+        && event != EVENT_OBJECT_DESTROY
+        && GetAncestor(window, GA_ROOT) != window
+    {
+        return;
+    }
     let sink = SINK.load(Ordering::Relaxed);
     if sink != 0 {
-        let _ = PostMessageW(
-            Some(hwnd(sink)),
-            DIRTY_MESSAGE,
-            WPARAM(event as usize),
-            LPARAM(window.0 as isize),
-        );
+        {
+            let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.0.contains(&(event, window.0 as isize)) {
+                if pending.0.len() < 128 {
+                    pending.0.push((event, window.0 as isize));
+                } else {
+                    pending.1 = true;
+                }
+            }
+        }
+        if !POSTED.swap(true, Ordering::AcqRel)
+            && PostMessageW(Some(hwnd(sink)), DIRTY_MESSAGE, WPARAM(0), LPARAM(0)).is_err()
+        {
+            POSTED.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -189,10 +265,11 @@ pub fn find_island(config: &Island, previous: Option<isize>) -> IslandMatch {
             let mut pid = 0;
             GetWindowThreadProcessId(window, Some(&mut pid));
             let path = process_path(pid).unwrap_or_default();
-            if search.config.process_hint.is_empty()
+            if (search.config.process_hint.is_empty()
                 || path
                     .to_lowercase()
-                    .ends_with(&search.config.process_hint.to_lowercase())
+                    .ends_with(&search.config.process_hint.to_lowercase()))
+                && search.found.len() < 32
             {
                 search.found.push(window.0 as isize);
             }
@@ -227,14 +304,29 @@ pub fn find_island(config: &Island, previous: Option<isize>) -> IslandMatch {
     }
 }
 
+/// 用于标题变更事件的廉价初筛，不在回调中打开进程或读取 Shell 图标。
+pub fn may_be_app_window(window: HWND) -> bool {
+    unsafe {
+        let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+        IsWindowVisible(window).as_bool()
+            && (ex & WS_EX_APPWINDOW.0 != 0
+                || ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
+                    && !GetWindow(window, GW_OWNER).is_ok_and(|owner| !owner.is_invalid()))
+    }
+}
+
 pub fn enumerate_apps(island: Option<isize>) -> Vec<App> {
     struct Context {
         own: u32,
         island: Option<isize>,
         apps: HashMap<String, App>,
+        count: usize,
     }
     unsafe extern "system" fn enumerate(window: HWND, param: LPARAM) -> BOOL {
         let ctx = &mut *(param.0 as *mut Context);
+        if ctx.count >= 1024 {
+            return FALSE;
+        }
         if Some(window.0 as isize) == ctx.island || !IsWindowVisible(window).as_bool() {
             return TRUE;
         }
@@ -302,6 +394,9 @@ pub fn enumerate_apps(island: Option<isize>) -> Vec<App> {
         } else {
             format!("exe:{}", exe.to_lowercase())
         };
+        if ctx.apps.len() >= 256 && !ctx.apps.contains_key(&key) {
+            return TRUE;
+        }
         let app = ctx.apps.entry(key.clone()).or_insert_with(|| App {
             key,
             name: exe
@@ -314,6 +409,10 @@ pub fn enumerate_apps(island: Option<isize>) -> Vec<App> {
             aumid,
             ..Default::default()
         });
+        if app.windows.len() >= 64 {
+            return TRUE;
+        }
+        ctx.count += 1;
         app.windows.push(AppWindow {
             handle: window.0 as isize,
             pid,
@@ -326,6 +425,7 @@ pub fn enumerate_apps(island: Option<isize>) -> Vec<App> {
         own: unsafe { GetCurrentProcessId() },
         island,
         apps: HashMap::new(),
+        count: 0,
     };
     unsafe {
         let _ = EnumWindows(Some(enumerate), LPARAM(&mut ctx as *mut _ as isize));
@@ -400,3 +500,8 @@ pub fn activate(window: &AppWindow) -> bool {
 // 编号：1：新增
 // 主要修改内容：实现岛仔发现/隐藏跟随、窗口事件、应用聚合及受限前台切换。
 // 修改目的：只读取第三方窗口，所有位置操作只作用于本程序；输入队列附加自动解绑。
+
+// 编号：2：修改
+// 主要修改内容：窗口事件合并到 128 项，位置钩子仅订阅岛进程；应用/窗口/候选列表增加硬上限。
+// 修改目的：避免全局位置事件洪泛、OS 消息堆积和无界元数据列表。
+// 完成后简述：事件溢出标记触发低频完整重扫，正常跟随只读取缓存的岛 HWND。

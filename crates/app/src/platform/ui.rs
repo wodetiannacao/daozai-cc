@@ -2,13 +2,16 @@ use super::{
     desktop::{self, Hooks},
     graphics::*,
     icons::{Bitmap, IconWorker},
+    mouse::{self, MouseHook},
     notification::{self, Feed, Suppressor},
     settings::{self, Settings},
     store::Store,
     system::{self, Backend, Command},
     util::*,
+    wake::{self, Wake},
 };
 use daozai_cc_core::{
+    cache::Cache,
     config::{Config, Hotkey},
     layout::{self, Rect, TailLayout},
     model::{App, AppWindow, RecentApps},
@@ -26,7 +29,9 @@ use windows::{
         Foundation::*,
         Graphics::Gdi::*,
         System::{LibraryLoader::*, RemoteDesktop::*, Threading::*, WinRT::*},
-        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*,
+        },
     },
     core::*,
 };
@@ -37,6 +42,12 @@ const SEND_TEST: u32 = WM_APP + 12;
 // 不在 WndProc 借用 Controller，避免 SetWindowPos/MessageBox 造成 &mut 重入。
 const RELAY_BASE: u32 = WM_APP + 0x1000;
 const HOTKEY_BASE: i32 = 700;
+const MAINTENANCE: usize = 1;
+const WORK: usize = 2;
+const NOTICE: usize = 3;
+const CORNER: usize = 4;
+const TOAST: usize = 5;
+const FEEDBACK: usize = 6;
 const TAIL: isize = 1;
 const PANEL: isize = 2;
 const OVERFLOW: isize = 3;
@@ -67,7 +78,7 @@ struct Hit {
 struct Surface {
     window: HWND,
     canvas: Option<Canvas>,
-    device: Rc<Device>,
+    device: Rc<DevicePool>,
     rect: Rect,
     dpi: u32,
     shown: bool,
@@ -77,7 +88,7 @@ struct Surface {
     focus: usize,
 }
 impl Surface {
-    fn new(instance: HINSTANCE, device: Rc<Device>, kind: isize, title: &str) -> Result<Self> {
+    fn new(instance: HINSTANCE, device: Rc<DevicePool>, kind: isize, title: &str) -> Result<Self> {
         unsafe {
             let passive = kind == TAIL || kind >= BANNER;
             let window = CreateWindowExW(
@@ -107,10 +118,10 @@ impl Surface {
             } else {
                 backdrop(window)
             };
-            let canvas = Canvas::new(device.clone(), window, 96)?;
+
             Ok(Self {
                 window,
-                canvas: Some(canvas),
+                canvas: None,
                 device,
                 rect: Rect::default(),
                 dpi: 96,
@@ -124,6 +135,7 @@ impl Surface {
     }
     fn place(&mut self, rect: Rect, dpi: u32, topmost: bool) -> Result<()> {
         unsafe {
+            let resized = self.rect.w != rect.w || self.rect.h != rect.h || self.dpi != dpi;
             if self.rect != rect || self.dpi != dpi || self.topmost != topmost {
                 self.dpi = dpi;
                 self.rect = rect;
@@ -141,40 +153,37 @@ impl Surface {
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 )?;
                 self.topmost = topmost;
-                self.ensure_canvas()?;
-                self.canvas
-                    .as_mut()
-                    .unwrap()
-                    .resize(rect.w as u32, rect.h as u32, dpi)?;
-                let kind = GetWindowLongPtrW(self.window, GWLP_USERDATA);
-                let radius = layout::px(if kind == TAIL { 20. } else { 24. }, dpi);
-                let region = if kind == TAIL {
-                    let dot = CreateEllipticRgn(
-                        0,
-                        layout::px(5., dpi),
-                        layout::px(30., dpi),
-                        layout::px(35., dpi),
-                    );
-                    if rect.w > layout::px(36., dpi) {
-                        let tail = CreateRoundRectRgn(
-                            layout::px(36., dpi),
+                if resized {
+                    let kind = GetWindowLongPtrW(self.window, GWLP_USERDATA);
+                    let radius = layout::px(if kind == TAIL { 20. } else { 24. }, dpi);
+                    let region = if kind == TAIL {
+                        let dot = CreateEllipticRgn(
                             0,
-                            rect.w + 1,
-                            rect.h + 1,
-                            radius * 2,
-                            radius * 2,
+                            layout::px(5., dpi),
+                            layout::px(30., dpi),
+                            layout::px(35., dpi),
                         );
-                        CombineRgn(Some(dot), Some(dot), Some(tail), RGN_OR);
-                        let _ = DeleteObject(tail.into());
+                        if rect.w > layout::px(36., dpi) {
+                            let tail = CreateRoundRectRgn(
+                                layout::px(36., dpi),
+                                0,
+                                rect.w + 1,
+                                rect.h + 1,
+                                radius * 2,
+                                radius * 2,
+                            );
+                            CombineRgn(Some(dot), Some(dot), Some(tail), RGN_OR);
+                            let _ = DeleteObject(tail.into());
+                        }
+                        dot
+                    } else {
+                        CreateRoundRectRgn(0, 0, rect.w + 1, rect.h + 1, radius * 2, radius * 2)
+                    };
+                    if SetWindowRgn(self.window, Some(region), true) == 0 {
+                        let _ = DeleteObject(region.into());
                     }
-                    dot
-                } else {
-                    CreateRoundRectRgn(0, 0, rect.w + 1, rect.h + 1, radius * 2, radius * 2)
-                };
-                if SetWindowRgn(self.window, Some(region), true) == 0 {
-                    let _ = DeleteObject(region.into());
+                    self.invalidate();
                 }
-                self.invalidate();
             }
             if !self.shown {
                 let _ = ShowWindow(self.window, SW_SHOWNOACTIVATE);
@@ -186,7 +195,7 @@ impl Surface {
     }
     fn ensure_canvas(&mut self) -> Result<()> {
         if self.canvas.is_none() {
-            self.canvas = Some(Canvas::new(self.device.clone(), self.window, self.dpi)?);
+            self.canvas = Some(Canvas::new(self.device.get()?, self.window, self.dpi)?);
         }
         Ok(())
     }
@@ -197,6 +206,8 @@ impl Surface {
             }
             self.shown = false;
         }
+        self.canvas = None;
+        self.hits.clear();
     }
     fn invalidate(&self) {
         if self.shown {
@@ -239,7 +250,8 @@ impl Drop for Surface {
 unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // 回调只处理无需业务状态的消息；所有 App 可变借用仅在外层消息循环中。
     match message {
-        WM_COMMAND | WM_CLOSE | WM_SIZE | WM_VSCROLL | WM_CAPTURECHANGED | WM_WTSSESSION_CHANGE => {
+        WM_COMMAND | WM_CLOSE | WM_SIZE | WM_VSCROLL | WM_CAPTURECHANGED | WM_WTSSESSION_CHANGE
+        | WM_DISPLAYCHANGE => {
             let _ = PostMessageW(Some(window), RELAY_BASE + message, w, l);
             LRESULT(0)
         }
@@ -297,7 +309,7 @@ struct Controller {
     apps: Vec<App>,
     recent: RecentApps,
     icons: IconWorker,
-    icon_images: HashMap<String, Bitmap>,
+    icon_images: Cache<String, Bitmap>,
     logos: HashMap<String, Bitmap>,
     island: Option<isize>,
     island_pid: u32,
@@ -309,7 +321,6 @@ struct Controller {
     dpi: u32,
     apps_dirty: bool,
     last_apps: Instant,
-    last_follow: Instant,
     queue: NotificationQueue,
     notification_healthy: bool,
     notification_status: String,
@@ -329,6 +340,13 @@ struct Controller {
     last_drag: Instant,
     last_tick: Instant,
     suppression_armed: bool,
+    wake: Wake,
+    mouse: MouseHook,
+    mouse_key: Option<(bool, Option<isize>, u32)>,
+    discover_island: bool,
+    last_discovery: Instant,
+    hovered: Option<usize>,
+    timers: HashMap<usize, Instant>,
 }
 
 pub fn run() -> std::result::Result<(), String> {
@@ -477,6 +495,7 @@ fn run_inner() -> std::result::Result<(), String> {
         show_settings = true;
     }
     app.follow().map_err(|e| e.to_string())?;
+    app.refresh_apps().map_err(|e| e.to_string())?;
     if show_settings || app.island.is_none() {
         app.show_settings();
     }
@@ -484,7 +503,7 @@ fn run_inner() -> std::result::Result<(), String> {
         app.feedback(&e.to_string());
     }
     unsafe {
-        if SetTimer(Some(host), 1, 100, None) == 0 {
+        if SetTimer(Some(host), MAINTENANCE, 5000, None) == 0 {
             return Err("无法创建界面定时器".into());
         }
         if WTSRegisterSessionNotification(host, NOTIFY_FOR_THIS_SESSION).is_err() {
@@ -499,7 +518,9 @@ fn run_inner() -> std::result::Result<(), String> {
                 }
                 break;
             }
-            if app.handle(&message) {
+            let handled = app.handle(&message);
+            app.after_message();
+            if handled {
                 continue;
             }
             if IsWindowVisible(app.settings.hwnd).as_bool()
@@ -510,7 +531,9 @@ fn run_inner() -> std::result::Result<(), String> {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        let _ = KillTimer(Some(host), 1);
+        for id in [MAINTENANCE, WORK, NOTICE, CORNER, TOAST, FEEDBACK] {
+            let _ = KillTimer(Some(host), id);
+        }
         let _ = WTSUnRegisterSessionNotification(host);
     }
     drop(app);
@@ -523,7 +546,7 @@ fn run_inner() -> std::result::Result<(), String> {
 
 impl Controller {
     fn new(host: HWND, instance: HINSTANCE, store: Store, config: Config) -> Result<Self> {
-        let device = Device::new()?;
+        let device = Rc::new(DevicePool::default());
         let settings = Settings::new(instance, &config)?;
         let tail = Surface::new(instance, device.clone(), TAIL, "岛仔控制中心入口与最近应用")?;
         let panel = Surface::new(instance, device.clone(), PANEL, "岛仔控制中心")?;
@@ -541,8 +564,8 @@ impl Controller {
         let now = Instant::now();
         let suppress = Suppressor::new();
         settings.populate(&config, suppress.qualified(&config.notifications));
-        let feed = Feed::start();
-        feed.pause(!config.notifications.enabled);
+        let wake = Wake::new(host);
+        let feed = Feed::start(wake.clone(), !config.notifications.enabled);
         Ok(Self {
             host,
             store,
@@ -553,14 +576,14 @@ impl Controller {
             overflow,
             banners,
             hooks: Some(Hooks::new(host)),
-            backend: Backend::start(),
+            backend: Backend::start(wake.clone()),
             feed,
             suppress,
             snapshot: Default::default(),
             apps: Vec::new(),
             recent: Default::default(),
-            icons: IconWorker::new(),
-            icon_images: HashMap::new(),
+            icons: IconWorker::new(wake.clone()),
+            icon_images: Cache::new(64, 2 * 1024 * 1024),
             logos: HashMap::new(),
             island: None,
             island_pid: 0,
@@ -572,7 +595,6 @@ impl Controller {
             dpi: 96,
             apps_dirty: true,
             last_apps: now - Duration::from_secs(10),
-            last_follow: now - Duration::from_secs(10),
             queue: Default::default(),
             notification_healthy: false,
             notification_status: "通知尚未授权".into(),
@@ -592,6 +614,13 @@ impl Controller {
             last_drag: now,
             last_tick: now,
             suppression_armed: false,
+            wake,
+            mouse: MouseHook::new(host),
+            mouse_key: None,
+            discover_island: true,
+            last_discovery: now - Duration::from_secs(60),
+            hovered: None,
+            timers: HashMap::new(),
         })
     }
     fn feedback(&mut self, text: &str) {
@@ -679,6 +708,8 @@ impl Controller {
         self.feed
             .pause(!config.notifications.enabled || self.locked);
         self.config = config;
+        self.discover_island = true;
+        self.mouse_key = None;
         self.apps_dirty = true;
         self.corner_since = None;
         self.corner_fired = false;
@@ -700,12 +731,28 @@ impl Controller {
             unsafe {
                 let mut pid = 0;
                 GetWindowThreadProcessId(hwnd(raw), Some(&mut pid));
-                if pid != self.island_pid {
+                if pid != self.island_pid || title(hwnd(raw)) != self.config.island.window_title {
                     self.island = None;
+                    self.discover_island = true;
                 }
             }
         }
-        let found = desktop::find_island(&self.config.island, self.island);
+        let found =
+            if self.discover_island || self.last_discovery.elapsed() >= Duration::from_secs(30) {
+                self.discover_island = false;
+                self.last_discovery = Instant::now();
+                desktop::find_island(&self.config.island, self.island)
+            } else {
+                desktop::IslandMatch {
+                    candidates: self.settings.candidates.clone(),
+                    selected: self.island,
+                    rect: self
+                        .island
+                        .filter(|raw| desktop::visible(hwnd(*raw)))
+                        .and_then(|raw| desktop::window_rect(hwnd(raw))),
+                    error: None,
+                }
+            };
         self.settings.candidates(&found.candidates);
         self.island = found.selected;
         self.island_rect = found.rect;
@@ -778,7 +825,17 @@ impl Controller {
             self.position_popup()?;
         }
         self.position_banners()?;
-        self.last_follow = Instant::now();
+        if let Some(hooks) = &mut self.hooks {
+            hooks.watch_island(
+                self.island,
+                if self.island.is_some() {
+                    self.island_pid
+                } else {
+                    0
+                },
+            );
+        }
+        self.configure_mouse();
         self.update_status();
         Ok(())
     }
@@ -840,6 +897,7 @@ impl Controller {
         self.panel_from_dot = false;
         self.panel.hide();
         self.drag = None;
+        self.snapshot.media_art = None;
         self.backend.send(Command::Refresh {
             monitor: self.monitor,
             panel: false,
@@ -847,21 +905,51 @@ impl Controller {
     }
     fn refresh_apps(&mut self) -> Result<()> {
         let foreground = unsafe { GetForegroundWindow() }.0 as isize;
-        self.apps = self
+        let next = self
             .recent
             .update(desktop::enumerate_apps(self.island), foreground);
+        let changed = self.apps != next;
+        self.apps = next;
         self.icons.retain(&self.apps);
         self.icon_images
-            .retain(|k, _| self.apps.iter().any(|a| &a.key == k));
-        for app in &self.apps {
-            self.icons.request(app, layout::px(32., self.dpi) as u32);
-        }
+            .retain(|key| self.apps.iter().any(|app| &app.key == key));
         self.last_apps = Instant::now();
         self.apps_dirty = false;
         self.follow()?;
-        self.tail.invalidate();
-        self.overflow.invalidate();
+        self.request_icons();
+        if changed {
+            self.tail.invalidate();
+            self.overflow.invalidate();
+        }
         Ok(())
+    }
+    fn request_icons(&mut self) {
+        let visible = self.tail_layout.map(|layout| layout.visible).unwrap_or(0);
+        let mut wanted: Vec<_> = self
+            .apps
+            .iter()
+            .take(visible)
+            .map(|app| app.key.clone())
+            .collect();
+        match &self.popup {
+            Some(Popup::Apps) => wanted.extend(
+                self.apps
+                    .iter()
+                    .skip(visible + self.popup_scroll)
+                    .take(9)
+                    .map(|app| app.key.clone()),
+            ),
+            Some(Popup::Windows(key)) => wanted.push(key.clone()),
+            None => {}
+        }
+        for key in wanted {
+            if self.icon_images.get(&key).is_none()
+                && let Some(app) = self.apps.iter().find(|app| app.key == key)
+            {
+                self.icons
+                    .request(app, layout::px(32., self.dpi).min(128) as u32);
+            }
+        }
     }
     fn position_popup(&mut self) -> Result<()> {
         let count = match &self.popup {
@@ -909,6 +997,12 @@ impl Controller {
                 self.queue.visible.len(),
             )
         };
+        let changed = self.banners.iter().enumerate().any(|(index, banner)| {
+            cards
+                .get(index)
+                .is_some_and(|rect| !banner.shown || banner.rect != *rect)
+                || banner.shown && cards.get(index).is_none()
+        });
         for (index, banner) in self.banners.iter_mut().enumerate() {
             if let Some(rect) = cards.get(index) {
                 banner.place(*rect, self.dpi, true)?;
@@ -916,50 +1010,160 @@ impl Controller {
                 banner.hide();
             }
         }
-        Ok(())
-    }
-    fn hot_corner(&mut self) -> Result<()> {
-        if !self.config.hot_corner.enabled || self.locked {
-            self.corner_since = None;
-            return Ok(());
-        }
-        unsafe {
-            let mut cursor = POINT::default();
-            GetCursorPos(&mut cursor)?;
-            let monitor = if self.island.is_some() {
-                HMONITOR(self.monitor as *mut _)
-            } else {
-                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
-            };
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return Ok(());
-            }
-            let hit = cursor.x >= info.rcMonitor.right - layout::px(5., self.dpi)
-                && cursor.x < info.rcMonitor.right
-                && cursor.y >= info.rcMonitor.top
-                && cursor.y < info.rcMonitor.top + layout::px(5., self.dpi);
-            if !hit {
-                self.corner_since = None;
-                self.corner_fired = false;
-            } else if !self.corner_fired {
-                let since = self.corner_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_millis(self.config.hot_corner.dwell_ms) {
-                    self.corner_fired = true;
-                    if !self.panel_open {
-                        if self.island.is_none() {
-                            self.work = rect(info.rcWork);
-                            self.monitor = monitor.0 as isize;
-                        }
-                        self.toggle_panel(false)?;
-                    }
+        if changed {
+            self.hovered = self
+                .banners
+                .iter()
+                .position(|banner| banner.shown && mouse_inside(banner.window));
+            if let Some(index) = self.hovered {
+                let mut tracking = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.banners[index].window,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tracking);
                 }
             }
         }
+        self.feed.request_logos(
+            self.queue
+                .visible
+                .iter()
+                .map(|banner| banner.notice.app_id.clone())
+                .collect(),
+        );
         Ok(())
+    }
+    fn arm(&mut self, id: usize, deadline: Option<Instant>) {
+        match deadline {
+            None => {
+                if self.timers.remove(&id).is_some() {
+                    unsafe {
+                        let _ = KillTimer(Some(self.host), id);
+                    }
+                }
+            }
+            Some(deadline) => {
+                if self.timers.get(&id).is_some_and(|old| *old <= deadline) {
+                    return;
+                }
+                let delay = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .clamp(10, u32::MAX as u128) as u32;
+                if unsafe { SetTimer(Some(self.host), id, delay, None) } != 0 {
+                    self.timers.insert(id, deadline);
+                } else {
+                    self.store
+                        .log("一次性工作计时器不可用，使用 5 秒维护事件兜底");
+                }
+            }
+        }
+    }
+    fn after_message(&mut self) {
+        if !self.feedback.is_empty() && self.feedback_until <= Instant::now() {
+            self.feedback.clear();
+            self.panel.invalidate();
+            self.update_status();
+        }
+        self.arm(
+            FEEDBACK,
+            (!self.feedback.is_empty()).then_some(self.feedback_until),
+        );
+        self.arm(
+            WORK,
+            (self.apps_dirty && !self.locked)
+                .then(|| (self.last_apps + Duration::from_millis(100)).max(Instant::now())),
+        );
+        let notice = self
+            .queue
+            .next_deadline_ms(self.hovered)
+            .map(|ms| self.last_tick + Duration::from_millis(ms));
+        self.arm(NOTICE, notice);
+        self.arm(
+            TOAST,
+            self.suppress
+                .has_pending()
+                .then(|| Instant::now() + Duration::from_secs(1)),
+        );
+        if !self.tail.shown
+            && !self.panel.shown
+            && !self.overflow.shown
+            && self.banners.iter().all(|surface| !surface.shown)
+        {
+            self.tail.device.release();
+        }
+    }
+    fn configure_mouse(&mut self) {
+        let enabled = self.config.hot_corner.enabled && !self.locked;
+        let target = self.island.map(|_| self.monitor);
+        let key = (enabled, target, self.dpi);
+        if self.mouse_key == Some(key) {
+            return;
+        }
+        self.mouse_key = Some(key);
+        if !self.mouse.configure(
+            enabled,
+            target.map(|raw| HMONITOR(raw as *mut _)),
+            layout::px(5., self.dpi),
+        ) {
+            self.store
+                .log("鼠标事件钩子不可用，热区降级为 5 秒位置校验；热键和小点正常");
+        }
+    }
+    fn corner_changed(&mut self) {
+        if mouse::inside() && self.config.hot_corner.enabled && !self.locked {
+            if !self.corner_fired && self.corner_since.is_none() {
+                let now = Instant::now();
+                self.corner_since = Some(now);
+                self.arm(
+                    CORNER,
+                    Some(now + Duration::from_millis(self.config.hot_corner.dwell_ms)),
+                );
+            }
+        } else {
+            self.corner_since = None;
+            self.corner_fired = false;
+            self.arm(CORNER, None);
+        }
+    }
+    fn hot_corner(&mut self) -> Result<()> {
+        self.mouse.sample();
+        if !mouse::inside() || !self.config.hot_corner.enabled || self.locked {
+            self.corner_changed();
+            return Ok(());
+        }
+        if self.corner_since.is_some_and(|at| {
+            at.elapsed() >= Duration::from_millis(self.config.hot_corner.dwell_ms)
+        }) && !self.corner_fired
+        {
+            self.corner_fired = true;
+            if !self.panel_open {
+                self.toggle_panel(false)?;
+            }
+        }
+        Ok(())
+    }
+    fn dismiss_deactivated(&mut self) {
+        let foreground = unsafe { GetForegroundWindow() };
+        if self.popup.is_some()
+            && foreground != self.overflow.window
+            && foreground != self.settings.hwnd
+        {
+            self.popup = None;
+            self.overflow.hide();
+        }
+        if self.panel_open
+            && self.drag.is_none()
+            && foreground != self.panel.window
+            && foreground != self.settings.hwnd
+            && foreground != self.overflow.window
+        {
+            self.close_panel();
+            let _ = self.position_banners();
+        }
     }
     fn tick(&mut self) -> Result<()> {
         // 在处理系统快照前保存绘制状态，才能发现正文更新和源通知移除。
@@ -975,18 +1179,14 @@ impl Controller {
             .as_millis()
             .min(u64::MAX as u128) as u64;
         self.last_tick = now;
-        if !self.locked
-            && (self.apps_dirty && self.last_apps.elapsed() > Duration::from_millis(80)
-                || self.last_apps.elapsed() >= Duration::from_secs(2))
-        {
-            self.refresh_apps()?;
-        } else if self.last_follow.elapsed() >= Duration::from_millis(250) {
-            self.follow()?;
-        }
-        while let Ok(event) = self.backend.rx.try_recv() {
+        let mut logos_changed = false;
+        for _ in 0..8 {
+            let Ok(event) = self.backend.rx.try_recv() else {
+                break;
+            };
             match event {
                 system::Event::Snapshot(s) => {
-                    if self.snapshot != *s {
+                    if self.panel_open && self.snapshot != *s {
                         self.snapshot = *s;
                         self.panel.invalidate();
                     }
@@ -994,17 +1194,39 @@ impl Controller {
                 system::Event::Error(e) => self.feedback(&e),
             }
         }
-        while let Ok((key, image)) = self.icons.rx.try_recv() {
-            self.icon_images.insert(key, image);
+        for _ in 0..16 {
+            let Ok((key, size, image)) = self.icons.rx.try_recv() else {
+                break;
+            };
+            self.icons.complete(&key, size);
+            if size != layout::px(32., self.dpi).min(128) as u32 {
+                continue;
+            }
+            if !self.apps.iter().any(|app| app.key == key) {
+                continue;
+            }
+            let cost = image.bgra.len();
+            self.icon_images.insert(key, image, cost);
             self.tail.invalidate();
             self.overflow.invalidate();
         }
-        while let Ok(event) = self.feed.rx.try_recv() {
+        self.request_icons();
+        for _ in 0..8 {
+            let Ok(event) = self.feed.rx.try_recv() else {
+                break;
+            };
             if self.locked || !self.config.notifications.enabled {
                 continue;
             }
             match event {
-                notification::Event::State { healthy, message } => {
+                notification::Event::State {
+                    epoch,
+                    healthy,
+                    message,
+                } => {
+                    if epoch != self.feed.epoch() {
+                        continue;
+                    }
                     self.notification_healthy = healthy;
                     self.notification_status = message;
                     if !healthy {
@@ -1014,7 +1236,14 @@ impl Controller {
                     self.update_status();
                 }
                 notification::Event::Access(text) => self.feedback(&text),
-                notification::Event::Snapshot { notices, logos } => {
+                notification::Event::Snapshot {
+                    epoch,
+                    notices,
+                    logos,
+                } => {
+                    if epoch != self.feed.epoch() {
+                        continue;
+                    }
                     if let Some(probe) = &mut self.suppress.probe
                         && notices.iter().any(|n| n.title == probe.test_title)
                         && probe.started.elapsed() < Duration::from_secs(20)
@@ -1026,14 +1255,18 @@ impl Controller {
                     if self.queue.pending.len() > before {
                         self.suppress.last_new = Some(Instant::now());
                     }
+                    logos_changed |= self.logos != logos;
                     self.logos = logos;
                 }
             }
         }
-        let hovered = self
-            .banners
-            .iter()
-            .position(|b| b.shown && mouse_inside(b.window));
+        if self
+            .hovered
+            .is_some_and(|index| !self.banners.get(index).is_some_and(|banner| banner.shown))
+        {
+            self.hovered = None;
+        }
+        let hovered = self.hovered;
         let capacity = layout::notifications(
             self.work,
             self.island_rect,
@@ -1062,6 +1295,15 @@ impl Controller {
                 b.invalidate();
             }
         }
+        if logos_changed {
+            for banner in &self.banners {
+                banner.invalidate();
+            }
+        }
+        self.process_suppression();
+        Ok(())
+    }
+    fn process_suppression(&mut self) {
         let may_suppress = self.notification_healthy
             && !self.locked
             && self.banners.iter().any(|b| b.shown && b.canvas.is_some())
@@ -1093,28 +1335,6 @@ impl Controller {
                 && !self.locked
                 && self.banners.iter().any(|b| b.shown && b.canvas.is_some()),
         );
-        self.hot_corner()?;
-        if self.popup.is_some() && self.opened_at.elapsed() > Duration::from_millis(300) {
-            let foreground = unsafe { GetForegroundWindow() };
-            if foreground != self.overflow.window && foreground != self.settings.hwnd {
-                self.popup = None;
-                self.overflow.hide();
-            }
-        }
-        if self.panel_open
-            && self.opened_at.elapsed() > Duration::from_millis(300)
-            && self.drag.is_none()
-        {
-            let foreground = unsafe { GetForegroundWindow() };
-            if foreground != self.panel.window
-                && foreground != self.settings.hwnd
-                && foreground != self.overflow.window
-            {
-                self.close_panel();
-                self.position_banners()?;
-            }
-        }
-        Ok(())
     }
     fn handle(&mut self, message: &MSG) -> bool {
         let mut relayed;
@@ -1130,37 +1350,127 @@ impl Controller {
         if window == self.host {
             match id {
                 WM_TIMER => {
-                    if let Err(e) = self.tick() {
-                        self.feedback(&format!("更新失败：{e}"));
+                    let timer = message.wParam.0;
+                    if timer != MAINTENANCE {
+                        unsafe {
+                            let _ = KillTimer(Some(self.host), timer);
+                        }
+                        self.timers.remove(&timer);
+                    }
+                    let result = (|| -> Result<()> {
+                        match timer {
+                            MAINTENANCE => {
+                                if !self.locked {
+                                    if self.last_apps.elapsed() >= Duration::from_secs(30) {
+                                        self.apps_dirty = true;
+                                    }
+                                    if self.last_discovery.elapsed() >= Duration::from_secs(30) {
+                                        self.discover_island = true;
+                                    }
+                                    self.follow()?;
+                                    self.mouse.sample();
+                                    self.corner_changed();
+                                }
+                                self.tick()?;
+                                self.dismiss_deactivated();
+                            }
+                            WORK => {
+                                if !self.locked && self.apps_dirty {
+                                    self.refresh_apps()?;
+                                }
+                                self.tick()?;
+                            }
+                            NOTICE => self.tick()?,
+                            TOAST => self.process_suppression(),
+                            CORNER => self.hot_corner()?,
+                            FEEDBACK => {} // after_message 只在到期时撤销提示并重绘一次。
+                            _ => {}
+                        }
+                        Ok(())
+                    })();
+                    if let Err(error) = result {
+                        self.feedback(&format!("更新失败：{error}"));
                     }
                     return true;
                 }
-                desktop::DIRTY_MESSAGE => {
-                    let kind = message.wParam.0 as u32;
-                    let raw = message.lParam.0;
-                    if self.suppress.probe.is_some()
-                        || self.config.notifications.hide_native_toasts
-                            && self.suppress.qualified(&self.config.notifications)
-                    {
-                        self.suppress.candidate(hwnd(raw));
+                wake::DATA_READY => {
+                    self.wake.acknowledge();
+                    if let Err(error) = self.tick() {
+                        self.feedback(&format!("结果处理失败：{error}"));
                     }
-                    if kind == EVENT_SYSTEM_FOREGROUND
-                        || [
+                    return true;
+                }
+                mouse::CORNER_CHANGED => {
+                    self.corner_changed();
+                    return true;
+                }
+                desktop::DIRTY_MESSAGE => {
+                    let (events, overflowed) = desktop::take_events();
+                    if overflowed {
+                        self.apps_dirty = true;
+                        self.discover_island = true;
+                    }
+                    let mut follow = false;
+                    let mut foreground = false;
+                    for (kind, raw) in events {
+                        if (self.suppress.probe.is_some()
+                            || self.config.notifications.hide_native_toasts
+                                && self.suppress.qualified(&self.config.notifications))
+                            && [
+                                EVENT_OBJECT_CREATE,
+                                EVENT_OBJECT_SHOW,
+                                EVENT_OBJECT_NAMECHANGE,
+                                EVENT_OBJECT_UNCLOAKED,
+                            ]
+                            .contains(&kind)
+                        {
+                            self.suppress.candidate(hwnd(raw));
+                        }
+                        foreground |= kind == EVENT_SYSTEM_FOREGROUND;
+                        if Some(raw) == self.island {
+                            follow = true;
+                            if kind == EVENT_OBJECT_DESTROY {
+                                self.discover_island = true;
+                            }
+                        } else if [
                             EVENT_OBJECT_CREATE,
-                            EVENT_OBJECT_DESTROY,
                             EVENT_OBJECT_SHOW,
-                            EVENT_OBJECT_HIDE,
                             EVENT_OBJECT_NAMECHANGE,
+                            EVENT_OBJECT_UNCLOAKED,
                         ]
                         .contains(&kind)
-                    {
-                        self.apps_dirty = true;
+                            && title(hwnd(raw)) == self.config.island.window_title
+                        {
+                            self.discover_island = true;
+                            follow = true;
+                        }
+                        if kind == EVENT_OBJECT_NAMECHANGE {
+                            let name = title(hwnd(raw));
+                            let mut known = false;
+                            for app in &mut self.apps {
+                                for window in &mut app.windows {
+                                    if window.handle == raw {
+                                        window.title = name.clone();
+                                        known = true;
+                                    }
+                                }
+                            }
+                            if known {
+                                self.overflow.invalidate();
+                            } else if !name.is_empty() && desktop::may_be_app_window(hwnd(raw)) {
+                                self.apps_dirty = true;
+                            }
+                        } else if kind != EVENT_OBJECT_LOCATIONCHANGE {
+                            self.apps_dirty = true;
+                        }
                     }
-                    if Some(raw) == self.island
-                        && let Err(e) = self.follow()
-                    {
-                        self.feedback(&e.to_string());
+                    if follow && let Err(error) = self.follow() {
+                        self.feedback(&error.to_string());
                     }
+                    if foreground {
+                        self.dismiss_deactivated();
+                    }
+                    self.process_suppression();
                     return true;
                 }
                 OPEN_SETTINGS => {
@@ -1185,6 +1495,8 @@ impl Controller {
                 WM_WTSSESSION_CHANGE => {
                     if message.wParam.0 as u32 == WTS_SESSION_LOCK {
                         self.locked = true;
+                        self.configure_mouse();
+                        self.corner_changed();
                         self.feed.pause(true);
                         self.notification_healthy = false;
                         self.queue.reset();
@@ -1203,6 +1515,8 @@ impl Controller {
                         self.locked = false;
                         self.feed.pause(!self.config.notifications.enabled);
                         self.apps_dirty = true;
+                        self.discover_island = true;
+                        self.configure_mouse();
                     }
                     return true;
                 }
@@ -1211,6 +1525,14 @@ impl Controller {
         }
         if window == self.settings.hwnd {
             match id {
+                WM_DISPLAYCHANGE => {
+                    self.mouse_key = None;
+                    self.discover_island = true;
+                    if let Err(error) = self.follow() {
+                        self.feedback(&error.to_string());
+                    }
+                    return true;
+                }
                 WM_CLOSE => {
                     unsafe {
                         let _ = ShowWindow(window, SW_HIDE);
@@ -1297,16 +1619,21 @@ impl Controller {
                         self.config.notifications.hide_native_toasts = false;
                         self.config.notifications.validated_environment = None;
                         let _ = self.store.save(&self.config);
-                        if let Ok(device) = Device::new() {
-                            for surface in [&mut self.tail, &mut self.panel, &mut self.overflow]
-                                .into_iter()
-                                .chain(self.banners.iter_mut())
-                            {
-                                surface.canvas = None;
-                                surface.device = device.clone();
-                                surface.invalidate();
-                            }
+                        for surface in [&mut self.tail, &mut self.panel, &mut self.overflow]
+                            .into_iter()
+                            .chain(self.banners.iter_mut())
+                        {
+                            surface.canvas = None;
                         }
+                        self.tail.device.release();
+                        // 下一次用户操作/状态改变才重试，不在设备持续失败时形成自激重绘循环。
+                    }
+                    return true;
+                }
+                WM_MOUSELEAVE if index >= 3 => {
+                    if self.hovered == Some(index - 3) {
+                        let _ = self.tick();
+                        self.hovered = None;
                     }
                     return true;
                 }
@@ -1320,6 +1647,19 @@ impl Controller {
                     return true;
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_RBUTTONUP => {
+                    if id == WM_MOUSEMOVE && index >= 3 && self.hovered != Some(index - 3) {
+                        let _ = self.tick();
+                        self.hovered = Some(index - 3);
+                        let mut tracking = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: window,
+                            dwHoverTime: 0,
+                        };
+                        unsafe {
+                            let _ = TrackMouseEvent(&mut tracking);
+                        }
+                    }
                     let scale = self.surface(index).dpi as f32 / 96.;
                     let x = (message.lParam.0 as u16 as i16) as f32 / scale;
                     let y = ((message.lParam.0 >> 16) as u16 as i16) as f32 / scale;
@@ -1386,7 +1726,9 @@ impl Controller {
                     return true;
                 }
                 WM_DPICHANGED => {
-                    self.last_follow = Instant::now() - Duration::from_secs(2);
+                    if let Err(error) = self.follow() {
+                        self.feedback(&error.to_string());
+                    }
                     return true;
                 }
                 _ => {}
@@ -1689,6 +2031,12 @@ impl Controller {
         }
     }
     fn paint(&mut self, index: usize) -> Result<()> {
+        if !self.surface(index).shown {
+            return Ok(());
+        }
+        if index <= 2 {
+            self.request_icons();
+        }
         self.surface_mut(index).ensure_canvas()?;
         let (w, h, dpi) = {
             let s = self.surface(index);
@@ -1725,6 +2073,9 @@ impl Controller {
         {
             probe.custom_shown = true;
         }
+        if index >= 3 {
+            self.process_suppression();
+        }
         Ok(())
     }
     fn draw_tail(&mut self) {
@@ -1744,7 +2095,7 @@ impl Controller {
             }
             for (i, app) in self.apps.iter().take(layout.visible).enumerate() {
                 let x = 42. + i as f32 * 36.;
-                if let Some(bitmap) = self.icon_images.get(&app.key).filter(|b| b.width > 0) {
+                if let Some(bitmap) = self.icon_images.peek(&app.key).filter(|b| b.width > 0) {
                     c.image(bitmap, bounds(x, 5., 30., 30.));
                 } else {
                     c.round(bounds(x, 5., 30., 30.), 8., BLUE);
@@ -2030,7 +2381,7 @@ impl Controller {
                         app.name.clone(),
                         format!("{} 个窗口", app.windows.len()),
                         Action::App(app.key.clone()),
-                        self.icon_images.get(&app.key),
+                        self.icon_images.peek(&app.key),
                     ));
                 }
             }
@@ -2046,7 +2397,7 @@ impl Controller {
                             }
                             .into(),
                             Action::Window(window.clone()),
-                            self.icon_images.get(key),
+                            self.icon_images.peek(key),
                         ));
                     }
                 }
@@ -2110,6 +2461,7 @@ impl Controller {
 }
 impl Drop for Controller {
     fn drop(&mut self) {
+        self.wake.close();
         self.suppress.restore_recent();
         if self.suppression_armed {
             self.store.disarm_suppression();
@@ -2154,3 +2506,8 @@ fn monitor_dpi(monitor: HMONITOR) -> u32 {
 // 编号：1：新增
 // 主要修改内容：实现完整桌面入口、面板、最近应用/多窗口下拉、通知卡片、设置协调、键盘操作及锁屏隐私。
 // 修改目的：将独立 Windows 后端连接为可运行产品；所有移动/置顶只针对本程序窗口，兼容失败明确降级。
+
+// 编号：2：修改
+// 主要修改内容：取消 100ms 常驻轮询；结果/窗口/鼠标事件驱动，5 秒维护、30 秒完整重扫及按需一次性期限。
+// 修改目的：静态尾巴不重绘，关闭窗口释放交换链，所有浮层隐藏时释放共享 GPU；只缓存/提取可见图标。
+// 完成后简述：面板关闭即停后台采样和媒体图片持有；热区仅进入后驻留计时，通知仅内容/悬停/到期变化处理。

@@ -7,7 +7,6 @@ name = "daozai-cc"
 version = "0.1.0"
 dependencies = [
  "daozai-cc-core",
- "serde",
  "toml",
  "windows",
  "windows-future",

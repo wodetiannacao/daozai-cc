@@ -1,8 +1,14 @@
-use super::util::*;
+use super::{
+    util::*,
+    wake::{Sender, Wake},
+};
 use daozai_cc_core::model::App;
 use std::{
     collections::HashMap,
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, SyncSender},
+    },
     thread,
 };
 use windows::{
@@ -21,24 +27,49 @@ use windows::{
 pub struct Bitmap {
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pub bgra: Arc<[u8]>,
+}
+impl Bitmap {
+    pub fn fit(self, maximum: u32) -> Self {
+        if self.width.max(self.height) <= maximum || self.width == 0 || self.height == 0 {
+            return self;
+        }
+        let scale = maximum as f64 / self.width.max(self.height) as f64;
+        let width = (self.width as f64 * scale).round().max(1.) as u32;
+        let height = (self.height as f64 * scale).round().max(1.) as u32;
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let index = (((y * self.height / height) * self.width + x * self.width / width) * 4)
+                    as usize;
+                pixels.extend_from_slice(&self.bgra[index..index + 4]);
+            }
+        }
+        Self {
+            width,
+            height,
+            bgra: pixels.into(),
+        }
+    }
 }
 pub struct IconWorker {
     tx: SyncSender<(App, u32)>,
-    pub rx: Receiver<(String, Bitmap)>,
+    pub rx: Receiver<(String, u32, Bitmap)>,
     pending: HashMap<String, u32>,
 }
 impl IconWorker {
-    pub fn new() -> Self {
-        let (tx, requests) = mpsc::sync_channel::<(App, u32)>(32);
-        let (results, rx) = mpsc::sync_channel(32);
+    pub fn new(wake: Wake) -> Self {
+        let (tx, requests) = mpsc::sync_channel::<(App, u32)>(8);
+        let (results, rx) = Sender::channel(8, wake);
         thread::spawn(move || {
             if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
                 return;
             }
             while let Ok((app, size)) = requests.recv() {
-                let image = extract(&app, size).unwrap_or_default();
-                if results.send((app.key, image)).is_err() {
+                let image = extract(&app, size)
+                    .map(|image| image.fit(size.min(128)))
+                    .unwrap_or_default();
+                if results.send((app.key, size, image)).is_err() {
                     break;
                 }
             }
@@ -53,11 +84,18 @@ impl IconWorker {
         }
     }
     pub fn request(&mut self, app: &App, size: u32) {
-        if self.pending.get(&app.key) == Some(&size) {
+        if self.pending.contains_key(&app.key) || self.pending.len() >= 8 {
             return;
         }
-        if self.tx.try_send((app.clone(), size)).is_ok() {
+        let mut job = app.clone();
+        job.windows.truncate(4);
+        if self.tx.try_send((job, size.min(128))).is_ok() {
             self.pending.insert(app.key.clone(), size);
+        }
+    }
+    pub fn complete(&mut self, key: &str, size: u32) {
+        if self.pending.get(key) == Some(&size) {
+            self.pending.remove(key);
         }
     }
     pub fn retain(&mut self, apps: &[App]) {
@@ -80,7 +118,7 @@ fn extract(app: &App, size: u32) -> Option<Bitmap> {
                     cx: size as i32,
                     cy: size as i32,
                 },
-                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+                SIIGBF_ICONONLY,
             ) {
                 let result = from_hbitmap(bitmap);
                 let _ = DeleteObject(bitmap.into());
@@ -140,7 +178,7 @@ unsafe fn from_hbitmap(bitmap: HBITMAP) -> Option<Bitmap> {
         return None;
     }
     let (width, height) = (details.bmWidth, details.bmHeight.abs());
-    if width <= 0 || height <= 0 || width > 2048 || height > 2048 {
+    if width <= 0 || height <= 0 || width > 256 || height > 256 {
         return None;
     }
     let mut info = BITMAPINFO {
@@ -178,7 +216,7 @@ unsafe fn from_hbitmap(bitmap: HBITMAP) -> Option<Bitmap> {
     Some(Bitmap {
         width: width as u32,
         height: height as u32,
-        bgra: bytes,
+        bgra: bytes.into(),
     })
 }
 unsafe fn from_hicon(icon: HICON, size: u32) -> Option<Bitmap> {
@@ -224,7 +262,7 @@ unsafe fn from_hicon(icon: HICON, size: u32) -> Option<Bitmap> {
         ok.then_some(Bitmap {
             width: size,
             height: size,
-            bgra: bytes,
+            bgra: bytes.into(),
         })
     });
     let _ = DeleteDC(dc);
@@ -260,9 +298,15 @@ pub fn stream_image(reference: impl Interface) -> Result<Bitmap> {
         if width == 0 || height == 0 || width > 2048 || height > 2048 {
             return Err(Error::new(E_FAIL, "图像尺寸超出上限"));
         }
+        // 解码后先缩放，CPU/GPU 缓存不保留原始 2048² 封面。
+        let scaler = factory.CreateBitmapScaler()?;
+        let ratio = (192. / width.max(height) as f64).min(1.);
+        width = (width as f64 * ratio).round().max(1.) as u32;
+        height = (height as f64 * ratio).round().max(1.) as u32;
+        scaler.Initialize(&frame, width, height, WICBitmapInterpolationModeFant)?;
         let converter = factory.CreateFormatConverter()?;
         converter.Initialize(
-            &frame,
+            &scaler,
             &GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone,
             None,
@@ -274,7 +318,7 @@ pub fn stream_image(reference: impl Interface) -> Result<Bitmap> {
         Ok(Bitmap {
             width,
             height,
-            bgra,
+            bgra: bgra.into(),
         })
     }
 }
@@ -282,3 +326,8 @@ pub fn stream_image(reference: impl Interface) -> Result<Bitmap> {
 // 编号：1：新增
 // 主要修改内容：实现异步应用图标提取、透明图标掩码恢复、系统图像流解码。
 // 修改目的：显示真实图标且不阻塞界面，限制图片和队列资源占用。
+
+// 编号：2：修改
+// 主要修改内容：共享像素 Arc、8 项有界按需图标任务、后台结果消息唤醒、封面缩放上限 192px。
+// 修改目的：避免深拷贝、所有应用预取和原尺寸图片常驻；无任务时线程阻塞。
+// 完成后简述：图标只提取可见项，图片缓存预算在 UI 统一执行，失败结果也可缓存。
