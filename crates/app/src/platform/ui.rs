@@ -51,13 +51,9 @@ const NOTICE: usize = 3;
 const CORNER: usize = 4;
 const TOAST: usize = 5;
 const FEEDBACK: usize = 6;
-const MUSIC_HOVER: usize = 7;
-const MUSIC_DISMISS: usize = 8;
-const MUSIC_PROGRESS: usize = 9;
 const FOLLOW_RECHECK: usize = 10;
 const SHELL_RECHECK: usize = 11;
 const MUSIC: isize = 4;
-const MUSIC_POPUP: isize = 5;
 const TAIL: isize = 1;
 const PANEL: isize = 2;
 const OVERFLOW: isize = 3;
@@ -71,8 +67,6 @@ enum Action {
     Bluetooth,
     Media(u8),
     MusicPlayer,
-    MusicVolume,
-    MusicMute,
     PinToggle(String),
     Volume,
     Mute,
@@ -148,7 +142,7 @@ struct Surface {
 impl Surface {
     fn new(instance: HINSTANCE, device: Rc<DevicePool>, kind: isize, title: &str) -> Result<Self> {
         unsafe {
-            let passive = [TAIL, MUSIC, MUSIC_POPUP].contains(&kind) || kind >= BANNER;
+            let passive = [TAIL, MUSIC].contains(&kind) || kind >= BANNER;
             let window = CreateWindowExW(
                 WS_EX_TOOLWINDOW
                     | WS_EX_NOREDIRECTIONBITMAP
@@ -176,7 +170,6 @@ impl Surface {
                 PANEL => Style::PANEL,
                 OVERFLOW => Style::POPUP,
                 MUSIC => Style::MUSIC,
-                MUSIC_POPUP => Style::MUSIC_POPUP,
                 _ => Style::NOTICE,
             };
 
@@ -397,7 +390,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_NCHITTEST if GetWindowLongPtrW(window, GWLP_USERDATA) != 0 => {
             let kind = GetWindowLongPtrW(window, GWLP_USERDATA);
             let pad = layout::px(
-                if kind == PANEL || kind == MUSIC_POPUP {
+                if kind == PANEL {
                     14.
                 } else if kind == TAIL || kind == MUSIC {
                     0.
@@ -417,8 +410,6 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     0.
                 } else if kind == MUSIC {
                     15.
-                } else if kind == MUSIC_POPUP {
-                    22.
                 } else {
                     20.
                 },
@@ -444,7 +435,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_DPICHANGED => {
             // 锚点拥有左右窗口的位置与 DPI；拒绝系统第二次用建议矩形覆盖同批移动。
             let kind = GetWindowLongPtrW(window, GWLP_USERDATA);
-            if ![TAIL, MUSIC, MUSIC_POPUP].contains(&kind) && l.0 != 0 {
+            if ![TAIL, MUSIC].contains(&kind) && l.0 != 0 {
                 let r = *(l.0 as *const RECT);
                 let _ = SetWindowPos(
                     window,
@@ -462,7 +453,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_MOUSEACTIVATE
             if {
                 let kind = GetWindowLongPtrW(window, GWLP_USERDATA);
-                [TAIL, MUSIC, MUSIC_POPUP].contains(&kind) || kind >= BANNER
+                [TAIL, MUSIC].contains(&kind) || kind >= BANNER
             } =>
         {
             LRESULT(MA_NOACTIVATE as isize)
@@ -487,12 +478,8 @@ struct Controller {
     settings: Settings,
     tail: Surface,
     music: Surface,
-    music_popup: Surface,
     media: media::Service,
     media_snapshot: media::Snapshot,
-    music_hover: Option<Instant>,
-    music_leave: Option<Instant>,
-    progress_at: Option<Instant>,
     panel: Surface,
     overflow: Surface,
     banners: Vec<Surface>,
@@ -517,9 +504,10 @@ struct Controller {
     // 与缓存几何一起保留其目标和显示器，避免在复核/重现时把副屏坐标套到主屏。
     last_good_anchor: Option<desktop::IslandAnchor>,
     follow_visibility: daozai_cc_core::island::FollowVisibility,
-    shape: daozai_cc_core::island::ShapeSettle,
+    shape: daozai_cc_core::island::SideFollow,
     shell_recheck: Option<Instant>,
-    late_region_ms: Option<u64>,
+    event_stamp: Option<u32>,
+    flight: super::follow_log::Flight,
     region_bounds: daozai_cc_core::island::RegionBounds,
     follow_clock: Instant,
     follow_log: super::follow_log::FollowLog,
@@ -767,9 +755,6 @@ fn run_inner() -> std::result::Result<(), String> {
             CORNER,
             TOAST,
             FEEDBACK,
-            MUSIC_HOVER,
-            MUSIC_DISMISS,
-            MUSIC_PROGRESS,
             FOLLOW_RECHECK,
             SHELL_RECHECK,
         ] {
@@ -791,7 +776,6 @@ impl Controller {
         let settings = Settings::new(instance, &config)?;
         let tail = Surface::new(instance, device.clone(), TAIL, "岛仔控制中心入口与最近应用")?;
         let music = Surface::new(instance, device.clone(), MUSIC, "音乐与同步歌词")?;
-        let music_popup = Surface::new(instance, device.clone(), MUSIC_POPUP, "音乐控台")?;
         let panel = Surface::new(instance, device.clone(), PANEL, "岛仔控制中心")?;
         let overflow = Surface::new(instance, device.clone(), OVERFLOW, "最近运行的应用")?;
         let mut banners = Vec::new();
@@ -821,12 +805,8 @@ impl Controller {
             settings,
             tail,
             music,
-            music_popup,
             media,
             media_snapshot: Default::default(),
-            music_hover: None,
-            music_leave: None,
-            progress_at: None,
             panel,
             overflow,
             banners,
@@ -852,7 +832,8 @@ impl Controller {
             follow_visibility: Default::default(),
             shape: Default::default(),
             shell_recheck: None,
-            late_region_ms: None,
+            event_stamp: None,
+            flight: Default::default(),
             region_bounds: Default::default(),
             follow_clock: Instant::now(),
             follow_log,
@@ -1038,12 +1019,12 @@ impl Controller {
         if self.locked {
             self.follow_visibility = Default::default();
             self.shape = Default::default();
-            self.late_region_ms = None;
+            self.flight = Default::default();
             self.island_rect = None;
             self.follow_at = None;
             self.shell_recheck = None;
             self.tail.hide();
-            self.hide_music();
+            self.music.hide();
             self.configure_media();
             return Ok(());
         }
@@ -1090,11 +1071,12 @@ impl Controller {
             self.region_bounds = Default::default();
             self.follow_visibility = Default::default();
             self.shape = Default::default();
-            self.late_region_ms = None;
+            self.flight = Default::default();
             self.last_good_anchor = None;
+            self.island_rect = None;
         }
         let was_hiding = self.follow_visibility.hide_at_ms().is_some();
-        let was_settling = self.shape.deadline().is_some();
+        let was_settling = self.shape.settling();
         let previous_body = self.island_rect;
         let old_sides = (
             self.tail.shown.then_some(self.tail.rect),
@@ -1132,51 +1114,98 @@ impl Controller {
             .is_some_and(|((of, nf), (ob, nb))| {
                 daozai_cc_core::island::translated_together(of, nf, ob, nb)
             });
-        let placement_sample = self.shape.observe(
-            now_ms,
-            self.island_rect,
-            sample,
-            change_screen || translation && self.shape.deadline().is_none(),
-        );
-        if sample.is_some() && self.shape.deadline().is_none() {
+        let geometry_event = event.is_some_and(|(k, _)| {
+            matches!(
+                k,
+                EVENT_OBJECT_LOCATIONCHANGE
+                    | EVENT_OBJECT_SHOW
+                    | EVENT_OBJECT_UNCLOAKED
+                    | EVENT_OBJECT_STATECHANGE
+                    | EVENT_OBJECT_REORDER
+            )
+        });
+        let now_tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        let event_ms = self
+            .event_stamp
+            .take()
+            .map(|ms| now_tick.saturating_sub(u64::from((now_tick as u32).wrapping_sub(ms))));
+        let decision = if let (Some(a), Some(body)) = (&found.anchor, sample)
+            && !hidden
+        {
+            let env = self.side_layout(a.work, a.dpi);
+            self.shape.context(daozai_cc_core::island::AnchorKey {
+                hwnd: a.hwnd,
+                pid: a.pid,
+                monitor: a.monitor,
+                dpi: a.dpi,
+                work: a.work,
+                insets: self.config.island.insets,
+                offset: env.offset,
+            });
+            let geometry = daozai_cc_core::island::Geometry {
+                body,
+                frame: a.actual,
+                region: a.region,
+            };
+            if previous_body.is_none() && geometry.whole_canvas(a.dpi) {
+                self.shape.missing(now_ms, geometry_event);
+                None
+            } else {
+                Some(self.shape.observe(
+                    now_ms,
+                    previous_body,
+                    geometry,
+                    env,
+                    change_screen
+                        || translation && previous_body != sample && !self.shape.settling(),
+                    geometry_event,
+                ))
+            }
+        } else {
+            if hidden {
+                self.shape.interrupt();
+            } else {
+                self.shape.missing(now_ms, geometry_event);
+            }
+            None
+        };
+        if let Some(d) = decision
+            && Some(d.body) == sample
+            && !self.shape.settling()
+        {
             self.last_good_anchor.clone_from(&found.anchor);
         }
         self.island_rect = self
             .follow_visibility
-            .resolve(now_ms, hidden, placement_sample);
-        // 原生 WINDOWPOS 可能先到，随后 SetWindowRgn 仅改剪区而无第二条位置消息。
-        // 仅这种“事件到达但还没有候选变化”补一次尾读，计时器本身不重新预约。
-        if hidden
-            || self.shape.deadline().is_some()
-            || self.late_region_ms.is_some_and(|t| now_ms >= t)
-        {
-            self.late_region_ms = None;
-        }
-        if !hidden
-            && (!translation || previous_body == sample)
-            && self.shape.deadline().is_none()
-            && event.is_some_and(|(k, _)| {
-                matches!(
-                    k,
-                    EVENT_OBJECT_LOCATIONCHANGE
-                        | EVENT_OBJECT_SHOW
-                        | EVENT_OBJECT_UNCLOAKED
-                        | EVENT_OBJECT_STATECHANGE
-                        | EVENT_OBJECT_REORDER
-                )
-            })
-        {
-            self.late_region_ms =
-                Some(now_ms.saturating_add(daozai_cc_core::island::ShapeSettle::QUIET_MS));
-        }
+            .resolve(now_ms, hidden, decision.map(|d| d.body));
         self.follow_at = self
             .follow_visibility
             .hide_at_ms()
             .into_iter()
             .chain(self.shape.deadline())
-            .chain(self.late_region_ms)
             .min()
             .map(|ms| self.follow_clock + Duration::from_millis(ms));
+        let candidate = decision.map_or("no-body", |d| d.source);
+        let cache = decision.is_some_and(|d| d.cache);
+        if geometry_event || self.shape.deadline().is_some() || previous_body != self.island_rect {
+            let env = self.side_layout(self.work, self.dpi);
+            self.flight.sample(
+                now_tick,
+                event_ms,
+                found
+                    .anchor
+                    .as_ref()
+                    .and_then(|a| a.region)
+                    .filter(|_| sample != previous_body && candidate != "reserve-canvas"),
+                sample
+                    .zip(previous_body)
+                    .filter(|_| candidate != "reserve-canvas")
+                    .map_or(0, |(n, o)| {
+                        daozai_cc_core::island::SideFollow::direction(o, n, env)
+                    }),
+                matches!(candidate, "verify-cache" | "verified-region"),
+            );
+        }
         self.island = found.selected;
         self.island_anchor = found.anchor;
         self.island_status = found.error.unwrap_or_else(|| {
@@ -1229,16 +1258,16 @@ impl Controller {
                 panel: true,
             });
         }
-        self.tail_layout = self.island_rect.and_then(|r| {
-            layout::tail(
-                r,
-                work,
-                dpi,
-                self.config.apps.visible_count,
-                self.apps.len(),
-                (self.config.island.offset_x, self.config.island.offset_y),
-            )
-        });
+        let positions = self
+            .island_rect
+            .map(|r| self.side_layout(work, dpi).project(r));
+        let tail_layout = positions.and_then(|p| p.tail);
+        if self.tail_layout.map(|t| (t.visible, t.overflow))
+            != tail_layout.map(|t| (t.visible, t.overflow))
+        {
+            self.tail.invalidate();
+        }
+        self.tail_layout = tail_layout;
         let topmost = self
             .last_good_anchor
             .as_ref()
@@ -1247,7 +1276,7 @@ impl Controller {
             self.tail
                 .side_plan(t.rect, dpi, topmost, self.island_anchor.as_ref())
         });
-        let music_rect = self.music_rect();
+        let music_rect = positions.and_then(|p| p.music);
         let music = music_rect.and_then(|r| {
             self.music
                 .side_plan(r, dpi, topmost, self.island_anchor.as_ref())
@@ -1281,7 +1310,9 @@ impl Controller {
                 self.close_panel();
             }
         }
-        self.finish_music(music_rect.is_some())?;
+        if music_rect.is_none() {
+            self.music.hide();
+        }
         let new_sides = (
             self.tail.shown.then_some(self.tail.rect),
             self.music.shown.then_some(self.music.rect),
@@ -1292,13 +1323,19 @@ impl Controller {
         {
             self.configure_media();
         }
-        let transition = was_hiding != self.follow_visibility.hide_at_ms().is_some()
-            || was_settling != self.shape.deadline().is_some()
+        let moved = old_sides != new_sides && !hidden && previous_body.is_some();
+        if moved {
+            self.flight
+                .placed(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() });
+        }
+        let transition = moved && matches!(candidate, "stable-placement" | "verified-region")
+            || was_hiding != self.follow_visibility.hide_at_ms().is_some()
+            || was_settling != self.shape.settling()
             || old_sides.0.is_some() != new_sides.0.is_some()
             || old_sides.1.is_some() != new_sides.1.is_some();
         let state = if self.follow_visibility.hide_at_ms().is_some() {
             "pending-hide"
-        } else if self.shape.deadline().is_some() {
+        } else if self.shape.settling() {
             "pending-shape"
         } else if self.island_rect.is_none() {
             "hidden"
@@ -1320,7 +1357,8 @@ impl Controller {
                 let anchor=self.island_anchor.as_ref().map_or_else(||"hwnd=none pid=0".into(),|a|a.diagnostic());
                 let (t0,m0)=old_sides; let (t1,m1)=new_sides;
                 let tail=side_change(t0,t1); let music=side_change(m0,m1);
-                format!("source={source} own=false {anchor} decision={state} placed_body={committed:?} z_repair={} tail={tail} {t0:?}->{t1:?} music={music} {m0:?}->{m1:?}",z_repair)
+                let f=&self.flight;
+                format!("event_ms={:?} first_region={:?} recognizable_ms={:?} candidate={candidate} cache_hit={cache} commit_ms={:?} commits={} source={source} own=false {anchor} decision={state} placed_body={committed:?} z_repair={} tail={tail} {t0:?}->{t1:?} music={music} {m0:?}->{m1:?}",f.event,f.first_region,f.recognizable,f.commit,f.commits,z_repair)
             });
         }
         if self.panel_open && self.panel_from_dot {
@@ -1389,42 +1427,24 @@ impl Controller {
             &effective,
             !self.locked
                 && (self.panel_open || self.config.music.enabled && self.island_rect.is_some()),
-            self.music_popup.shown,
         );
     }
-    fn hide_music(&mut self) {
-        if matches!(self.drag, Some(Action::MusicVolume)) {
-            self.drag = None;
-            self.backend.set_drag(false);
-            unsafe {
-                if GetCapture() == self.music_popup.window {
-                    let _ = ReleaseCapture();
-                }
-            }
+    fn side_layout(&self, work: Rect, dpi: u32) -> layout::SideLayout {
+        layout::SideLayout {
+            work,
+            dpi,
+            offset: (self.config.island.offset_x, self.config.island.offset_y),
+            count: self.config.apps.visible_count,
+            apps: self.apps.len(),
+            music: self.config.music.enabled
+                && !self.locked
+                && self.media_snapshot.available
+                && (!self.config.music.playing_only || self.media_snapshot.playing),
         }
-        self.music.hide();
-        self.music_popup.hide();
-        self.music_hover = None;
-        self.music_leave = None;
-        self.progress_at = None;
     }
     fn music_rect(&self) -> Option<Rect> {
         self.island_rect
-            .filter(|_| {
-                self.config.music.enabled
-                    && !self.locked
-                    && self.media_snapshot.available
-                    && (!self.config.music.playing_only || self.media_snapshot.playing)
-            })
-            .and_then(|r| {
-                layout::music(
-                    r,
-                    self.work,
-                    self.dpi,
-                    (self.config.island.offset_x, self.config.island.offset_y),
-                    self.tail_layout.map(|t| t.rect),
-                )
-            })
+            .and_then(|r| self.side_layout(self.work, self.dpi).project(r).music)
     }
     fn position_music(&mut self) -> Result<()> {
         let old = self.music.shown.then_some(self.music.rect);
@@ -1436,62 +1456,13 @@ impl Controller {
         {
             self.music.place_one(p)?;
         }
-        self.finish_music(music.is_some())?;
+        if music.is_none() {
+            self.music.hide();
+        }
         if old != music {
             self.follow_log.record(true,||format!("source=media own=false hwnd={:?} pid={} enabled={} session={} playing={} music={} {old:?}->{music:?}",self.island,self.island_pid,self.config.music.enabled,self.media_snapshot.available,self.media_snapshot.playing,side_change(old,music)));
         }
         self.configure_media();
-        Ok(())
-    }
-    fn finish_music(&mut self, visible: bool) -> Result<()> {
-        if !visible {
-            self.hide_music();
-        } else if self.music_popup.shown {
-            self.place_music_popup()?;
-            if self.media_snapshot.playing && self.progress_at.is_none() {
-                self.progress_at = Some(Instant::now() + Duration::from_secs(1));
-            } else if !self.media_snapshot.playing {
-                self.progress_at = None;
-            }
-        }
-        Ok(())
-    }
-    fn place_music_popup(&mut self) -> Result<()> {
-        let a = self.music.rect;
-        let w = layout::px(328., self.music.dpi);
-        let h = layout::px(188., self.music.dpi);
-        let mut y = a.y - h - layout::px(10., self.music.dpi);
-        if y < self.work.y + layout::px(32., self.music.dpi) {
-            y = a.bottom() + layout::px(10., self.music.dpi);
-        }
-        self.music_popup.place(
-            layout::clamp_to_work(
-                Rect {
-                    x: a.x + a.w / 2 - w / 2,
-                    y,
-                    w,
-                    h,
-                },
-                self.work,
-            ),
-            self.music.dpi,
-            true,
-        )
-    }
-    fn show_music_popup(&mut self) -> Result<()> {
-        if !self.music.shown {
-            return Ok(());
-        }
-        self.popup = None;
-        self.overflow.hide();
-        if self.panel_open {
-            self.close_panel();
-        }
-        self.place_music_popup()?;
-        self.configure_media();
-        if self.media_snapshot.playing {
-            self.progress_at = Some(Instant::now() + Duration::from_secs(1));
-        }
         Ok(())
     }
     fn draw_music(&mut self) {
@@ -1569,7 +1540,7 @@ impl Controller {
         s.add(
             bounds(0., 0., (w - 96.).max(43.), 48.),
             Action::MusicPlayer,
-            "打开当前媒体应用；悬停打开控台",
+            "打开当前媒体应用",
         );
         for (i, (x, y, width, height)) in layout::music_controls(w).into_iter().enumerate() {
             s.add(
@@ -1578,157 +1549,6 @@ impl Controller {
                 ["上一首", "播放/暂停", "下一首"][i],
             );
         }
-    }
-    fn draw_music_popup(&mut self) {
-        let s = &mut self.music_popup;
-        let c = s.canvas.as_ref().unwrap();
-        let v = &self.media_snapshot;
-        let pink = [0.98, 0.24, 0.42, 0.95];
-        let lyric = [1., 0.48, 0.62, 0.98];
-        c.begin();
-        c.shell(bounds(0., 0., 328., 188.), 22.);
-        if s.hover_hit == Some(0) {
-            c.round(bounds(10., 10., 308., 66.), 12., [1., 1., 1., 0.10]);
-        }
-        if let Some(art) = &v.art {
-            c.image_rounded(art, bounds(14., 14., 56., 56.), 12.);
-        } else {
-            c.album_placeholder(bounds(14., 14., 56., 56.), 12.);
-        }
-        c.media_text(
-            &v.title,
-            bounds(82., 16., 230., 20.),
-            13.5,
-            true,
-            false,
-            WHITE,
-        );
-        let artist = if v.artist.is_empty() {
-            v.source_name.clone()
-        } else {
-            format!("{} · {}", v.artist, v.source_name)
-        };
-        c.media_text(
-            &artist,
-            bounds(82., 36., 230., 17.),
-            11.4,
-            false,
-            false,
-            MUTED,
-        );
-        let progress = if v.duration_ms > 0 {
-            v.position() as f32 / v.duration_ms as f32
-        } else {
-            0.
-        };
-        c.round(bounds(82., 61., 230., 3.5), 1.75, [1., 1., 1., 0.18]);
-        if progress > 0. {
-            c.round(
-                bounds(82., 61., 230. * progress.clamp(0., 1.), 3.5),
-                1.75,
-                pink,
-            );
-        }
-        let time = |ms: u64| format!("{}:{:02}", ms / 60000, ms / 1000 % 60);
-        c.media_text(
-            &format!("{} / {}", time(v.position()), time(v.duration_ms)),
-            bounds(82., 66., 230., 13.),
-            10.,
-            false,
-            false,
-            MUTED,
-        );
-        c.round(bounds(14., 82., 300., 39.), 10., [1., 1., 1., 0.10]);
-        let current = if self.config.music.lyrics_enabled && !v.current.is_empty() {
-            format!("♪ {}", v.current)
-        } else if !self.config.music.lyrics_enabled {
-            "联网歌词已关闭".into()
-        } else if v.loading {
-            "♪ 正在同步匹配双引擎歌词…".into()
-        } else {
-            "♪ 纯音乐或暂无时间轴歌词".into()
-        };
-        c.media_text(
-            &current,
-            bounds(20., 85., 288., if v.next.is_empty() { 33. } else { 18. }),
-            12.,
-            true,
-            true,
-            if v.synced { lyric } else { WHITE },
-        );
-        if self.config.music.lyrics_enabled && !v.next.is_empty() {
-            c.media_text(
-                &v.next,
-                bounds(20., 102., 288., 16.),
-                10.5,
-                false,
-                true,
-                MUTED,
-            );
-        }
-        for (i, x, y, w, h, glyph) in [
-            (0, 16., 130., 34., 30., Glyph::Previous),
-            (
-                1,
-                56.,
-                128.,
-                38.,
-                34.,
-                if v.playing { Glyph::Pause } else { Glyph::Play },
-            ),
-            (2, 100., 130., 34., 30., Glyph::Next),
-        ] {
-            c.round(
-                bounds(x, y, w, h),
-                h / 2.,
-                if i == 1 {
-                    pink
-                } else if s.hover_hit == Some(i + 1) {
-                    [1., 1., 1., 0.22]
-                } else {
-                    [1., 1., 1., 0.10]
-                },
-            );
-            c.glyph(
-                glyph,
-                x + w / 2.,
-                y + h / 2.,
-                if i == 1 { 15. } else { 14. },
-                if v.controls[i] { WHITE } else { MUTED },
-            );
-        }
-        c.glyph(
-            Glyph::Speaker,
-            164.,
-            145.,
-            16.,
-            if v.muted { MUTED } else { WHITE },
-        );
-        let volume = if v.muted { 0. } else { v.volume.unwrap_or(0.) };
-        let knob = 180. + 132. * volume;
-        c.round(bounds(180., 142.75, 132., 4.5), 2.25, [1., 1., 1., 0.18]);
-        if volume > 0. {
-            c.round(bounds(180., 142.75, 132. * volume, 4.5), 2.25, BLUE);
-        }
-        c.dot(knob, 145., 6.2, WHITE);
-        s.add(
-            bounds(12., 12., 304., 64.),
-            Action::MusicPlayer,
-            "打开当前媒体应用",
-        );
-        for (i, r) in [
-            (0, bounds(16., 130., 34., 30.)),
-            (1, bounds(56., 128., 38., 34.)),
-            (2, bounds(100., 130., 34., 30.)),
-        ] {
-            s.add(
-                r,
-                Action::Media(i as u8),
-                ["上一首", "播放或暂停", "下一首"][i],
-            );
-        }
-        s.add(bounds(152., 133., 24., 24.), Action::MusicMute, "静音");
-        s.add(bounds(180., 133., 132., 24.), Action::MusicVolume, "音量");
     }
     fn panel_rect(&self) -> Rect {
         let w = layout::px(348., self.dpi);
@@ -2006,9 +1826,6 @@ impl Controller {
             .next_deadline_ms(self.hovered)
             .map(|ms| self.last_tick + Duration::from_millis(ms));
         self.arm(NOTICE, notice);
-        self.arm(MUSIC_HOVER, self.music_hover);
-        self.arm(MUSIC_DISMISS, self.music_leave);
-        self.arm(MUSIC_PROGRESS, self.progress_at);
         self.arm(FOLLOW_RECHECK, self.follow_at);
         self.arm(SHELL_RECHECK, self.shell_recheck);
         self.arm(
@@ -2019,7 +1836,6 @@ impl Controller {
         );
         if !self.tail.shown
             && !self.music.shown
-            && !self.music_popup.shown
             && !self.panel.shown
             && !self.overflow.shown
             && self.banners.iter().all(|surface| !surface.shown)
@@ -2112,7 +1928,6 @@ impl Controller {
             self.snapshot.media_duration = self.media_snapshot.duration_ms as f32 / 1000.;
             self.panel.invalidate();
             self.music.invalidate();
-            self.music_popup.invalidate();
             self.position_music()?;
         }
         // 在处理系统快照前保存绘制状态，才能发现正文更新和源通知移除。
@@ -2478,42 +2293,6 @@ impl Controller {
                                     self.follow_impl(Some((WM_TIMER, 0)))?;
                                 }
                             }
-                            MUSIC_HOVER => {
-                                let due = self.music_hover.is_some_and(|at| at <= Instant::now());
-                                self.music_hover = None;
-                                let on_control = self
-                                    .music
-                                    .hover_hit
-                                    .and_then(|i| self.music.hits.get(i))
-                                    .is_some_and(|hit| matches!(hit.action, Action::Media(_)));
-                                // KillTimer不移除已入队WM_TIMER；过期悬停不能在按钮点击后打开控台。
-                                if due
-                                    && !on_control
-                                    && self.music.shown
-                                    && mouse_inside(&self.music)
-                                {
-                                    self.show_music_popup()?;
-                                }
-                            }
-                            MUSIC_DISMISS => {
-                                self.music_leave = None;
-                                if self.drag.is_none()
-                                    && !mouse_inside(&self.music)
-                                    && !mouse_inside(&self.music_popup)
-                                {
-                                    self.music_popup.hide();
-                                    self.progress_at = None;
-                                    self.configure_media();
-                                }
-                            }
-                            MUSIC_PROGRESS => {
-                                self.progress_at = None;
-                                if self.music_popup.shown && self.media_snapshot.playing {
-                                    self.music_popup.invalidate();
-                                    self.progress_at =
-                                        Some(Instant::now() + Duration::from_secs(1));
-                                }
-                            }
                             CORNER => self.hot_corner()?,
                             FEEDBACK => {} // after_message 只在到期时撤销提示并重绘一次。
                             _ => {}
@@ -2552,19 +2331,20 @@ impl Controller {
                         self.discover_island = true;
                     }
                     let known = self.island;
-                    let island_event = events.iter().copied().find(|(_, raw)| {
+                    let island_event = events.iter().copied().find(|(_, raw, _)| {
                         Some(*raw) == known || desktop::is_island_event(hwnd(*raw))
                     });
-                    if let Some(source) = island_event
-                        && let Err(e) = self.follow_impl(Some(source))
-                    {
-                        self.feedback(&e.to_string());
+                    if let Some((kind, raw, ms)) = island_event {
+                        self.event_stamp = Some(ms);
+                        if let Err(e) = self.follow_impl(Some((kind, raw))) {
+                            self.feedback(&e.to_string());
+                        }
                     }
                     // 单纯的岛几何变化已经处理完，不检查 Shell、标题、通知或 MRU。
                     if island_event.is_some()
                         && !overflowed
                         && !self.discover_island
-                        && events.iter().all(|(kind, raw)| {
+                        && events.iter().all(|(kind, raw, _)| {
                             [EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_STATECHANGE].contains(kind)
                                 && (Some(*raw) == known || desktop::is_island_event(hwnd(*raw)))
                         })
@@ -2573,7 +2353,7 @@ impl Controller {
                     }
                     let mut follow = false;
                     let mut foreground = false;
-                    for (kind, raw) in events {
+                    for (kind, raw, _) in events {
                         if let Some(hooks) = &mut self.hooks {
                             hooks.watch_shell(hwnd(raw));
                         }
@@ -2690,7 +2470,7 @@ impl Controller {
                         self.close_panel();
                         self.follow_visibility = Default::default();
                         self.shape = Default::default();
-                        self.late_region_ms = None;
+                        self.flight = Default::default();
                         self.follow_at = None;
                         self.shell_recheck = None;
                         self.island_rect = None;
@@ -2698,7 +2478,7 @@ impl Controller {
                             "source=session-lock decision=hide (privacy)".into()
                         });
                         self.tail.hide();
-                        self.hide_music();
+                        self.music.hide();
                         self.configure_media();
                         self.overflow.hide();
                         self.popup = None;
@@ -2801,8 +2581,6 @@ impl Controller {
             Some(2)
         } else if window == self.music.window {
             Some(8)
-        } else if window == self.music_popup.window {
-            Some(9)
         } else {
             self.banners
                 .iter()
@@ -2834,7 +2612,6 @@ impl Controller {
                             &mut self.panel,
                             &mut self.overflow,
                             &mut self.music,
-                            &mut self.music_popup,
                         ]
                         .into_iter()
                         .chain(self.banners.iter_mut())
@@ -2847,10 +2624,6 @@ impl Controller {
                     return true;
                 }
                 WM_MOUSELEAVE => {
-                    if index == 8 || index == 9 {
-                        self.music_hover = None;
-                        self.music_leave = Some(Instant::now() + Duration::from_millis(240));
-                    }
                     let surface = self.surface_mut(index);
                     if surface.hover_hit.take().is_some() {
                         surface.invalidate();
@@ -2894,18 +2667,6 @@ impl Controller {
                         - self.surface(index).style.pad;
                     let hit = self.surface(index).hit(x, y);
                     if id == WM_MOUSEMOVE {
-                        if index == 8 || index == 9 {
-                            self.music_leave = None;
-                            if index == 8 && matches!(hit, Some((Action::Media(_), _))) {
-                                self.music_hover = None;
-                            } else if index == 8
-                                && !self.music_popup.shown
-                                && self.music_hover.is_none()
-                            {
-                                self.music_hover =
-                                    Some(Instant::now() + Duration::from_millis(160));
-                            }
-                        }
                         let surface = self.surface_mut(index);
                         let hovered = surface.hits.iter().rposition(|h| {
                             x >= h.rect.left
@@ -2928,12 +2689,8 @@ impl Controller {
                         }
                     }
                     if id == WM_LBUTTONDOWN {
-                        if index == 8 && matches!(hit, Some((Action::Media(_), _))) {
-                            self.music_hover = None;
-                        }
                         if let Some((action, _)) = &hit
                             && match action {
-                                Action::MusicVolume => self.media_snapshot.volume.is_some(),
                                 Action::Volume => self.snapshot.volume.is_some(),
                                 Action::Brightness => {
                                     self.snapshot.brightness.is_some()
@@ -2960,13 +2717,6 @@ impl Controller {
                             }
                             self.dispatch(action, Some(x));
                             self.backend.set_drag(false);
-                            if index == 9
-                                && !mouse_inside(&self.music_popup)
-                                && !mouse_inside(&self.music)
-                            {
-                                self.music_leave =
-                                    Some(Instant::now() + Duration::from_millis(240));
-                            }
                         } else if let Some((action, _)) = hit {
                             self.dispatch(action, Some(x));
                         }
@@ -3252,10 +3002,7 @@ impl Controller {
                             .copied()
                             .unwrap_or(false)
                     {
-                        if !self
-                            .media
-                            .send(self.media_snapshot.epoch, media::Command::Media(command))
-                        {
+                        if !self.media.send(self.media_snapshot.epoch, command) {
                             self.feedback("媒体控制繁忙，请稍后重试");
                         }
                     } else if self.media_snapshot.available {
@@ -3419,30 +3166,6 @@ impl Controller {
                         app_launch::activate_aumid(&source)
                             .or_else(|_| app_launch::shell_identity(&source))?;
                     }
-                    self.music_popup.hide();
-                    self.progress_at = None;
-                    self.configure_media();
-                }
-                Action::MusicVolume => {
-                    if let Some(old) = self.media_snapshot.volume {
-                        let value = x.map(|x| (x - 180.) / 132.).unwrap_or(old).clamp(0., 1.);
-                        self.media_snapshot.volume = Some(value);
-                        self.music_popup.invalidate();
-                        if self.drag.is_none()
-                            || self.last_drag.elapsed() >= Duration::from_millis(60)
-                        {
-                            let _ = self
-                                .media
-                                .send(self.media_snapshot.epoch, media::Command::Volume(value));
-                            self.last_drag = Instant::now();
-                        }
-                    }
-                }
-                Action::MusicMute => {
-                    let _ = self.media.send(
-                        self.media_snapshot.epoch,
-                        media::Command::Mute(!self.media_snapshot.muted),
-                    );
                 }
             }
             Ok(())
@@ -3523,7 +3246,6 @@ impl Controller {
             1 => &self.panel,
             2 => &self.overflow,
             8 => &self.music,
-            9 => &self.music_popup,
             _ => &self.banners[index - 3],
         }
     }
@@ -3533,7 +3255,6 @@ impl Controller {
             1 => &mut self.panel,
             2 => &mut self.overflow,
             8 => &mut self.music,
-            9 => &mut self.music_popup,
             _ => &mut self.banners[index - 3],
         }
     }
@@ -3567,7 +3288,6 @@ impl Controller {
             1 => self.draw_panel(),
             2 => self.draw_overflow(),
             8 => self.draw_music(),
-            9 => self.draw_music_popup(),
             _ => self.draw_notice(index - 3),
         }
         let s = self.surface(index);
@@ -4258,3 +3978,5 @@ fn monitor_dpi(monitor: HMONITOR) -> u32 {
 // 编号：7：修改；主要修改内容：岛事件直接摆位、隐藏单次复核、异步诊断、自身 DPI 不反馈；修改目的：去除误隐藏与反复首显的卡顿；完成后简述：左右同批只移动、成功后更新命中区和缓存，通知激活不变。
 
 // 编号：8：修改；主要修改内容：独立几何/隐藏截止，双侧避让和相对层级修复，右侧图标切换最小化；修改目的：高展开完整显示且收回不二跳；完成后简述：通知点击仍仅走原激活链路。
+
+// 编号：9：修改；主要修改内容：双侧共用投影和开合诊断，删除音乐悬停窗与计时器；修改目的：加快重复开合并保留横条直接点击。

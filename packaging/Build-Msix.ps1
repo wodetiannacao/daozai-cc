@@ -1,7 +1,7 @@
 # 旧版可选路径，不是默认交付；推荐 Build-Setup.ps1。
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version = '0.1.7.0',
+    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version = '0.1.8.0',
     [string]$Publisher = 'CN=DaozaiCC Development',
     [switch]$SignTest,
     [string]$CertificatePath,
@@ -114,3 +114,5 @@ try {
 # 编号：7：修改；主要修改内容：同步 0.1.6；修改目的：交付附属窗口跟随修复；完成后简述：安装 AppId 和用户配置位置不变。
 
 # 编号：8：修改；主要修改内容：同步 0.1.7 版本；修改目的：交付跟随、显隐和应用图标修复；完成后简述：沿用原 AppId 和安装路径。
+
+# 编号：9：修改；主要修改内容：同步 0.1.8；修改目的：交付跟随加速和音乐横条交互更新。

@@ -471,3 +471,65 @@ mod tall_layout_tests {
     }
 }
 // 编号：7：修改；主要修改内容：顶部带避让岛体和另一侧控件，无侧向净空才换行；修改目的：避免高展开把控件夹进岛内；完成后简述：覆盖负坐标、多 DPI 及双边退路。
+
+/// 同一组输入既用来预演摆位，也用来实际提交；隐藏的音乐条不占位。
+#[derive(Clone, Copy)]
+pub struct SideLayout {
+    pub work: Rect,
+    pub dpi: u32,
+    pub offset: (i32, i32),
+    pub count: usize,
+    pub apps: usize,
+    pub music: bool,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Positions {
+    pub tail: Option<TailLayout>,
+    pub music: Option<Rect>,
+    dpi: u32,
+    // 负/正 X 是左右避让；其余为上/下或被迫重叠。高度变化可能改变避让方向。
+    sides: [i8; 2],
+}
+impl SideLayout {
+    pub fn project(self, body: Rect) -> Positions {
+        let tail = tail(
+            body,
+            self.work,
+            self.dpi,
+            self.count,
+            self.apps,
+            self.offset,
+        );
+        let music = self
+            .music
+            .then(|| music(body, self.work, self.dpi, self.offset, tail.map(|t| t.rect)))
+            .flatten();
+        let side = |r: Rect| {
+            if r.right() <= body.x {
+                -1
+            } else if r.x >= body.right() {
+                1
+            } else if r.bottom() <= body.y {
+                -2
+            } else if r.y >= body.bottom() {
+                2
+            } else {
+                3
+            }
+        };
+        Positions {
+            tail,
+            music,
+            dpi: self.dpi,
+            sides: [tail.map_or(0, |t| side(t.rect)), music.map_or(0, side)],
+        }
+    }
+    pub fn fits_top(self, body: Rect) -> bool {
+        let p = self.project(body);
+        let inside = |r: Rect| r == clamp_to_work(r, self.work);
+        p.sides[0] == 1
+            && p.tail.is_some_and(|t| inside(t.rect))
+            && (!self.music || p.sides[1] == -1 && p.music.is_some_and(inside))
+    }
+}
+// 编号：8：新增；主要修改内容：共用双侧摆位投影和空间校验；修改目的：用实际矩形、方向和折叠数识别无效外形变化。

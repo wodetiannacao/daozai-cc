@@ -2,13 +2,13 @@
 
 为「岛仔」灵动岛配套的 Windows 11 独立控制中心小程序。不修改岛仔本身。
 
-当前版本 **0.1.7**。高展开时两侧优先贴在顶部控制带之外；展开/收回合并中间几何，真正隐藏才收起。点击已在前台的应用图标会最小化当前窗口。[Windows 实机验收与日志](docs/WINDOWS-ACCEPTANCE.md#017-本机回归)。
+当前版本 **0.1.8**。普通顶部岛重复开合时，通过已验证的终点提前摆位；陌生形态仍保守确认。高展开沿用完整避让，真正隐藏才收起。点击已在前台的应用图标会最小化当前窗口。[Windows 实机验收与日志](docs/WINDOWS-ACCEPTANCE.md#018-本机回归)。
 
 ## 已实现的功能
 
 - 按窗口标题「岛仔」定位灵动岛，在岛右侧贴一个控制中心小点；岛整体隐藏时，小点和程序图标一起隐藏；岛展开时跟随稳定后的可见右缘、对齐顶部控制带，无位移动画
 - 小点右侧按固定项→未固定最近应用排列，共用默认 3 个直显位置（1～10）；最多固定16项，其余收成「+N」，未运行固定项保留图标并可启动
-- 岛左侧音乐胶囊采用 MacDock 玻璃/封面/字体风格，扩为 272×48 DIP，横条内常显上一首、播放/暂停、下一首；保留悬停控台，GSMTC 事件共享媒体；有有效曲目才占位，支持播放/暂停/切歌、当前/下一句歌词。**联网歌词默认开启**，会向网易云/LRCLIB发送曲名、歌手及访问IP；可在设置关闭，失败回歌手，不记录曲目日志。
+- 岛左侧音乐胶囊采用 MacDock 玻璃/封面/字体风格，扩为 272×48 DIP，横条内常显上一首、播放/暂停、下一首；悬停只高亮，点击封面或文字打开播放器，GSMTC 事件共享媒体；有有效曲目才占位，支持播放/暂停/切歌、当前歌词。**联网歌词默认开启**，会向网易云/LRCLIB发送曲名、歌手及访问IP；可在设置关闭，失败回歌手，不记录曲目日志。
 - 控制中心面板：Wi-Fi/蓝牙/声音右侧箭头打开二级列表，支持保存网络连接/断开、蓝牙配对列表及系统设置、默认输出切换；媒体、亮度、音量、电池、网络、省电、截图。不含勿扰、夜间模式、飞行模式。也可通过右上角热区或 `Win+Alt+C` 唤出
 - 自定义系统通知：优先通过 `UserNotificationListener`，不可用时读取系统通知库的只读快照，显示独立卡片；右上（默认）、岛下居中、右下三种位置，支持来源应用点击激活、超长时长及0秒不自动消失，保持有界堆叠
 - TOML 设置、通知/无线电授权、候选窗口选择、原生 toast 兼容测试、标准 Inno Setup 安装包和 GitHub Actions
@@ -43,7 +43,7 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK
 # ./packaging/Build-Setup.ps1 -IsccPath '路径\ISCC.exe'
 ```
 
-安装与通知细节见 [安装与通知说明](docs/SETUP-NOTIFICATIONS.md)。版本 **0.1.7**，生成 `dist/DaozaiCC-Setup-0.1.7-x64.exe`、`dist/daozai-cc.exe`、便携 ZIP、`SHA256.txt` 和依赖许可证。Setup 使用 `PrivilegesRequired=lowest`，默认安装到 `%LOCALAPPDATA%\Programs\DaozaiCC`，创建开始菜单快捷方式；桌面快捷方式和开机自启均可选，默认不勾。自启仅写 HKCU Run 项，卸载清理安装文件、快捷方式、自启和自有 AUMID 项，保留用户配置。无需证书和包身份；普通 EXE 直接运行也可工作。
+安装与通知细节见 [安装与通知说明](docs/SETUP-NOTIFICATIONS.md)。版本 **0.1.8**，生成 `dist/DaozaiCC-Setup-0.1.8-x64.exe`、`dist/daozai-cc.exe`、便携 ZIP、`SHA256.txt` 和依赖许可证。Setup 使用 `PrivilegesRequired=lowest`，默认安装到 `%LOCALAPPDATA%\Programs\DaozaiCC`，创建开始菜单快捷方式；桌面快捷方式和开机自启均可选，默认不勾。自启仅写 HKCU Run 项，卸载清理安装文件、快捷方式、自启和自有 AUMID 项，保留用户配置。无需证书和包身份；普通 EXE 直接运行也可工作。
 
 工作流 [.github/workflows/build.yml](.github/workflows/build.yml) 使用 `windows-latest`，通过 Chocolatey 安装 Inno Setup、执行 Windows 测试及构建；主产物为 Setup.exe，artifact 名 `DaozaiCC-Windows-x64`，同时含 EXE、便携包、校验值和许可证。仅上传 artifact，不创建 Release、不修改计费或远程设置。本次 Linux 未生成安装器、未运行 Windows UI。
 
@@ -108,3 +108,5 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK
 <!-- 编号：8：修改；主要修改内容：同步 0.1.6 安装包、跟随行为和日志入口；修改目的：便于覆盖安装与验证；完成后简述：通知激活沿用 0.1.5。 -->
 
 <!-- 编号：9：修改；主要修改内容：更新版本、双侧布局和图标点击说明；修改目的：同步 0.1.7 的行为与验证边界；完成后简述：不改变通知激活与电源行为。 -->
+
+<!-- 编号：10：修改；主要修改内容：更新跟随、音乐条和安装包；修改目的：指向 0.1.8 验收。 -->

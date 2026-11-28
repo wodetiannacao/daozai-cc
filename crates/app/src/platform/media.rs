@@ -14,22 +14,12 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use windows::{
-    Foundation::TypedEventHandler,
-    Media::Control::*,
-    Win32::{
-        Media::Audio::{Endpoints::*, *},
-        System::{Com::*, WinRT::*},
-    },
-    core::*,
-};
+use windows::{Foundation::TypedEventHandler, Media::Control::*, Win32::System::WinRT::*, core::*};
 const SESSION: u32 = 1;
 const META: u32 = 2;
 const PLAY: u32 = 4;
 const TIME: u32 = 8;
 const CONFIG: u32 = 16;
-const AUDIO: u32 = 32;
-const OUTPUT: u32 = 64;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub epoch: u64,
@@ -38,20 +28,14 @@ pub struct Snapshot {
     pub title: String,
     pub artist: String,
     pub source: String,
-    pub source_name: String,
     pub art: Option<Bitmap>,
     pub position_ms: u64,
     pub duration_ms: u64,
     pub anchor: Instant,
     pub rate: f64,
     pub current: String,
-    pub next: String,
     pub synced: bool,
-    pub loading: bool,
-    pub checked: bool,
     pub controls: [bool; 3],
-    pub volume: Option<f32>,
-    pub muted: bool,
 }
 impl Default for Snapshot {
     fn default() -> Self {
@@ -62,20 +46,14 @@ impl Default for Snapshot {
             title: String::new(),
             artist: String::new(),
             source: String::new(),
-            source_name: String::new(),
             art: None,
             position_ms: 0,
             duration_ms: 0,
             anchor: Instant::now(),
             rate: 1.,
             current: String::new(),
-            next: String::new(),
             synced: false,
-            loading: false,
-            checked: false,
             controls: [false; 3],
-            volume: None,
-            muted: false,
         }
     }
 }
@@ -93,18 +71,11 @@ impl Snapshot {
         }
     }
 }
-#[derive(Clone)]
-pub enum Command {
-    Media(u8),
-    Volume(f32),
-    Mute(bool),
-}
 struct State {
     config: Music,
     demand: bool,
-    popup: bool,
     dirty: u32,
-    commands: VecDeque<(u64, Command)>,
+    commands: VecDeque<(u64, u8)>,
     snapshot: Snapshot,
     revision: u64,
     error: Option<&'static str>,
@@ -130,16 +101,10 @@ impl Shared {
             || old.title != snapshot.title
             || old.artist != snapshot.artist
             || old.source != snapshot.source
-            || old.source_name != snapshot.source_name
             || old.art != snapshot.art
             || old.current != snapshot.current
-            || old.next != snapshot.next
             || old.synced != snapshot.synced
-            || old.loading != snapshot.loading
-            || old.checked != snapshot.checked
             || old.controls != snapshot.controls
-            || old.volume != snapshot.volume
-            || old.muted != snapshot.muted
             || old.rate != snapshot.rate
             || old.duration_ms != snapshot.duration_ms
             || old.position().abs_diff(snapshot.position()) > 250;
@@ -165,7 +130,6 @@ impl Service {
             state: Mutex::new(State {
                 config,
                 demand: false,
-                popup: false,
                 dirty: SESSION | CONFIG,
                 commands: VecDeque::new(),
                 snapshot: Snapshot::default(),
@@ -182,27 +146,23 @@ impl Service {
         shared.signal.notify();
         Self { shared, seen: 0 }
     }
-    pub fn configure(&self, config: &Music, demand: bool, popup: bool) {
+    pub fn configure(&self, config: &Music, demand: bool) {
         self.shared
             .network
             .store(config.lyrics_enabled && demand, Ordering::Release);
         let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.config != *config || s.demand != demand || s.popup != popup {
+        if s.config != *config || s.demand != demand {
             s.config = config.clone();
             s.demand = demand;
-            s.popup = popup;
-            s.dirty |= CONFIG | SESSION | AUDIO;
+            s.dirty |= CONFIG | SESSION;
             drop(s);
             self.shared.signal.notify();
         }
     }
-    pub fn send(&self, epoch: u64, command: Command) -> bool {
+    pub fn send(&self, epoch: u64, command: u8) -> bool {
         let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.commands.len() >= 8 {
             return false;
-        }
-        if matches!(command, Command::Volume(_)) {
-            s.commands.retain(|(_, c)| !matches!(c, Command::Volume(_)));
         }
         s.commands.push_back((epoch, command));
         drop(s);
@@ -341,21 +301,6 @@ fn read(s: &GlobalSystemMediaTransportControlsSession, next: &mut Snapshot, bits
             next.art = None;
         }
         let source = s.SourceAppUserModelId().unwrap_or_default().to_string();
-        if next.source != source || next.source_name.is_empty() {
-            next.source_name =
-                windows::ApplicationModel::AppInfo::GetFromAppUserModelId(&HSTRING::from(&source))
-                    .and_then(|a| a.DisplayInfo())
-                    .and_then(|d| d.DisplayName())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|_| {
-                        source
-                            .rsplit(['\\', '/'])
-                            .next()
-                            .unwrap_or(&source)
-                            .trim_end_matches(".exe")
-                            .to_owned()
-                    });
-        }
         next.source = source;
     }
     let playback = (bits & (META | PLAY | SESSION | CONFIG) != 0).then(|| s.GetPlaybackInfo());
@@ -416,82 +361,6 @@ fn read(s: &GlobalSystemMediaTransportControlsSession, next: &mut Snapshot, bits
     }
     next.available &= !next.title.trim().is_empty();
 }
-#[implement(IAudioEndpointVolumeCallback)]
-struct VolumeCallback(Arc<Shared>);
-impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
-    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
-        self.0.notify(AUDIO);
-        Ok(())
-    }
-}
-#[implement(IMMNotificationClient)]
-struct OutputCallback(Arc<Shared>);
-impl IMMNotificationClient_Impl for OutputCallback_Impl {
-    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> Result<()> {
-        self.0.notify(OUTPUT | AUDIO);
-        Ok(())
-    }
-    fn OnDeviceAdded(&self, _: &PCWSTR) -> Result<()> {
-        Ok(())
-    }
-    fn OnDeviceRemoved(&self, _: &PCWSTR) -> Result<()> {
-        self.0.notify(OUTPUT | AUDIO);
-        Ok(())
-    }
-    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> Result<()> {
-        if flow == eRender && role == eMultimedia {
-            self.0.notify(OUTPUT | AUDIO);
-        }
-        Ok(())
-    }
-    fn OnPropertyValueChanged(
-        &self,
-        _: &PCWSTR,
-        _: &windows::Win32::Foundation::PROPERTYKEY,
-    ) -> Result<()> {
-        Ok(())
-    }
-}
-struct Audio {
-    endpoint: IAudioEndpointVolume,
-    callback: IAudioEndpointVolumeCallback,
-    enumerator: IMMDeviceEnumerator,
-    devices: IMMNotificationClient,
-}
-impl Audio {
-    fn open(shared: &Arc<Shared>) -> Result<Self> {
-        unsafe {
-            let e: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
-            let endpoint: IAudioEndpointVolume = e
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)?
-                .Activate(CLSCTX_INPROC_SERVER, None)?;
-            let callback: IAudioEndpointVolumeCallback = VolumeCallback(shared.clone()).into();
-            endpoint.RegisterControlChangeNotify(&callback)?;
-            let devices: IMMNotificationClient = OutputCallback(shared.clone()).into();
-            if let Err(e) = e.RegisterEndpointNotificationCallback(&devices) {
-                let _ = endpoint.UnregisterControlChangeNotify(&callback);
-                return Err(e);
-            }
-            Ok(Self {
-                endpoint,
-                callback,
-                enumerator: e,
-                devices,
-            })
-        }
-    }
-}
-impl Drop for Audio {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self.endpoint.UnregisterControlChangeNotify(&self.callback);
-            let _ = self
-                .enumerator
-                .UnregisterEndpointNotificationCallback(&self.devices);
-        }
-    }
-}
 fn run(shared: Arc<Shared>) {
     if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
         shared.fail("共享媒体服务初始化失败");
@@ -539,18 +408,15 @@ fn run(shared: Arc<Shared>) {
     let mut track = String::new();
     let mut lyric_epoch = 0u64;
     let mut requested = String::new();
-    let mut audio: Option<Audio> = None;
-    let mut audio_attempted = false;
     let mut timeout = None;
     while shared.signal.wait(timeout) {
-        let (mut bits, config, demand, popup, commands) = {
+        let (mut bits, config, demand, commands) = {
             let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             let bits = std::mem::take(&mut s.dirty);
             (
                 bits,
                 s.config.clone(),
                 s.demand,
-                s.popup,
                 std::mem::take(&mut s.commands),
             )
         };
@@ -559,8 +425,6 @@ fn run(shared: Arc<Shared>) {
             if session.take().is_some() {
                 shared.session_epoch.fetch_add(1, Ordering::AcqRel);
             }
-            audio = None;
-            audio_attempted = false;
             lyric_epoch = lyric_epoch.wrapping_add(1);
             lyrics.cancel(lyric_epoch);
             lines.clear();
@@ -586,99 +450,51 @@ fn run(shared: Arc<Shared>) {
                 bits |= META | PLAY | TIME;
             }
         }
-        if bits & OUTPUT != 0 {
-            audio = None;
-            audio_attempted = false;
-        }
-        if !popup {
-            audio_attempted = false;
-        }
-        if popup && audio.is_none() && !audio_attempted {
-            audio_attempted = true;
-            audio = Audio::open(&shared).ok();
-            if audio.is_none() {
-                next.volume = None;
-                next.muted = false;
-                if bits & (CONFIG | OUTPUT) != 0 {
-                    shared.fail("当前声音输出不可访问，可重新打开控台或检查系统声音设置");
-                }
+        for (epoch, action) in commands {
+            if next.epoch != epoch {
+                continue;
             }
-            bits |= AUDIO;
-        } else if !popup {
-            audio = None;
-            next.volume = None;
-        }
-        for (epoch, command) in commands {
-            let changed = if matches!(command, Command::Media(_)) {
-                META | PLAY | TIME
-            } else {
-                AUDIO
-            };
-            let result = match command {
-                Command::Media(action) if next.epoch == epoch => session
-                    .as_ref()
-                    .map(|s| {
-                        if !next.controls.get(action as usize).copied().unwrap_or(false) {
-                            return Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL));
-                        }
-                        match action {
-                            0 => s.value.TrySkipPreviousAsync()?.join(),
-                            1 => {
-                                if s.value
-                                    .GetPlaybackInfo()?
-                                    .Controls()?
-                                    .IsPlayPauseToggleEnabled()?
-                                {
-                                    s.value.TryTogglePlayPauseAsync()?.join()
-                                } else if next.playing {
-                                    s.value.TryPauseAsync()?.join()
-                                } else {
-                                    s.value.TryPlayAsync()?.join()
-                                }
-                            }
-                            _ => s.value.TrySkipNextAsync()?.join(),
-                        }
-                        .and_then(|ok| {
-                            if ok {
-                                Ok(())
+            let result = session
+                .as_ref()
+                .map(|s| {
+                    if !next.controls.get(action as usize).copied().unwrap_or(false) {
+                        return Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+                    }
+                    match action {
+                        0 => s.value.TrySkipPreviousAsync()?.join(),
+                        1 => {
+                            if s.value
+                                .GetPlaybackInfo()?
+                                .Controls()?
+                                .IsPlayPauseToggleEnabled()?
+                            {
+                                s.value.TryTogglePlayPauseAsync()?.join()
+                            } else if next.playing {
+                                s.value.TryPauseAsync()?.join()
                             } else {
-                                Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+                                s.value.TryPlayAsync()?.join()
                             }
-                        })
+                        }
+                        _ => s.value.TrySkipNextAsync()?.join(),
+                    }
+                    .and_then(|ok| {
+                        if ok {
+                            Ok(())
+                        } else {
+                            Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL))
+                        }
                     })
-                    .unwrap_or_else(|| {
-                        Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL))
-                    }),
-                Command::Volume(value) => audio
-                    .as_ref()
-                    .map(|a| unsafe {
-                        a.endpoint
-                            .SetMasterVolumeLevelScalar(value.clamp(0., 1.), std::ptr::null())
-                    })
-                    .unwrap_or(Ok(())),
-                Command::Mute(value) => audio
-                    .as_ref()
-                    .map(|a| unsafe { a.endpoint.SetMute(value, std::ptr::null()) })
-                    .unwrap_or(Ok(())),
-                _ => continue,
-            };
+                })
+                .unwrap_or_else(|| Err(Error::from_hresult(windows::Win32::Foundation::E_FAIL)));
             if result.is_err() {
                 shared.fail("当前媒体操作失败或播放器不支持，请在播放器中操作");
             }
-            bits |= changed;
+            bits |= META | PLAY | TIME;
         }
         if let Some(s) = &session {
             read(&s.value, &mut next, bits);
         } else {
             next = Snapshot::default();
-        }
-        if let Some(a) = &audio
-            && bits & AUDIO != 0
-        {
-            unsafe {
-                next.volume = a.endpoint.GetMasterVolumeLevelScalar().ok();
-                next.muted = a.endpoint.GetMute().is_ok_and(|b| b.as_bool());
-            }
         }
         {
             let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -696,15 +512,10 @@ fn run(shared: Arc<Shared>) {
             requested.clear();
             track = key.clone();
             next.current.clear();
-            next.next.clear();
-            next.loading = false;
             next.synced = false;
-            next.checked = !config.lyrics_enabled;
         }
         if config.lyrics_enabled && next.available && requested != key {
             requested = key.clone();
-            next.loading = true;
-            next.checked = false;
             lyrics.submit(lyrics_net::Request {
                 epoch: lyric_epoch,
                 key: key.clone(),
@@ -721,14 +532,10 @@ fn run(shared: Arc<Shared>) {
             && reply.key == track
         {
             lines = reply.lines;
-            next.loading = false;
-            next.checked = true;
             next.synced = !lines.is_empty();
         }
         let position = next.position();
-        let (current, following) = lyrics::current(&lines, position);
-        next.current = current;
-        next.next = following;
+        next.current = lyrics::current(&lines, position).0;
         if next.playing && next.available && (next.duration_ms == 0 || position < next.duration_ms)
         {
             timeout = lyrics::next_delay(&lines, position, next.rate)
@@ -737,7 +544,6 @@ fn run(shared: Arc<Shared>) {
         shared.publish(&next);
     }
     drop(session);
-    drop(audio);
     drop(lyrics);
     if let Some(m) = manager {
         if let Some(t) = manager_tokens[0] {
@@ -755,3 +561,5 @@ fn run(shared: Arc<Shared>) {
 // 主要修改内容：共享 GSMTC 五类事件订阅/解绑、代次控制、歌词期限和弹层音量事件。
 // 修改目的：控制中心关闭后音乐仍工作，硬件采样不常驻；无520ms轮询和声波循环。
 // 完成后简述：会话32/命令8/快照1/歌词邮箱1；无消费者时释放封面和端点，仅会话变化通知。
+
+// 编号：2：修改；主要修改内容：移除控台专用的端点订阅、音量命令和详细展示字段；修改目的：横条只消费共享媒体状态与当前歌词。

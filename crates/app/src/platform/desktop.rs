@@ -171,8 +171,9 @@ pub fn above_island(side: HWND, island: HWND, topmost: bool) -> Option<HWND> {
     }
     None
 }
-static PENDING: Mutex<(Vec<(u32, isize)>, bool)> = Mutex::new((Vec::new(), false));
-pub fn take_events() -> (Vec<(u32, isize)>, bool) {
+type TimedEvent = (u32, isize, u32);
+static PENDING: Mutex<(Vec<TimedEvent>, bool)> = Mutex::new((Vec::new(), false));
+pub fn take_events() -> (Vec<TimedEvent>, bool) {
     // 先清除合并标志；并发到达的事件会再发消息，不能丢失唤醒。
     POSTED.store(false, Ordering::Release);
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
@@ -385,7 +386,7 @@ unsafe extern "system" fn event(
     object: i32,
     child: i32,
     _: u32,
-    _: u32,
+    event_ms: u32,
 ) {
     if window.is_invalid()
         || event >= EVENT_OBJECT_CREATE
@@ -451,9 +452,13 @@ unsafe extern "system" fn event(
     if sink != 0 {
         {
             let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-            if !pending.0.contains(&(event, window.0 as isize)) {
+            if !pending
+                .0
+                .iter()
+                .any(|&(k, w, _)| k == event && w == window.0 as isize)
+            {
                 if pending.0.len() < 128 {
-                    pending.0.push((event, window.0 as isize));
+                    pending.0.push((event, window.0 as isize, event_ms));
                 } else {
                     pending.1 = true;
                 }
@@ -1066,3 +1071,5 @@ pub fn activate_detailed(window: &AppWindow, mut log: impl FnMut(&str)) -> bool 
 // 编号：5：修改；主要修改内容：单次采集窗口可见证据和几何、过滤自身 PID；修改目的：把合成信号与真正隐藏分开；完成后简述：DWM 边框和分层 alpha 只供诊断，不作为隐藏依据。
 
 // 编号：6：修改；主要修改内容：关联同线程分层显示窗、识别空区域、按相对层级摆位，点击时核验前台 PID；修改目的：区分隐藏与合成交接；完成后简述：只移动自家浮层，最小化仅作用于用户点击的应用。
+
+// 编号：7：修改；主要修改内容：合并窗口事件时保留首个系统时间戳；修改目的：可诊断投递延迟，不增加钩子。

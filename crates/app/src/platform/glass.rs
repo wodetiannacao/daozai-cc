@@ -35,12 +35,6 @@ impl Style {
         tint: 0.12,
         sigma: 30.,
     };
-    pub const MUSIC_POPUP: Self = Self {
-        radius: 22.,
-        pad: 14.,
-        tint: 0.36,
-        sigma: 30.,
-    };
     pub const TAIL: Self = Self {
         radius: 0.,
         pad: 0.,
@@ -519,3 +513,5 @@ fn transparency_enabled() -> bool {
 // 完成后简述：无单独持续合成循环，隐藏由Surface释放。
 
 // 编号：4：修改；主要修改内容：无阴影边距的贴靠窗口跳过首显透明动画；修改目的：恢复后立即可见；完成后简述：面板、通知和控台仍使用原过渡。
+
+// 编号：5：修改；主要修改内容：删除音乐控台专用样式；修改目的：仅保留横条交互。

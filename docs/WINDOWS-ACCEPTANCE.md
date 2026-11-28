@@ -5,7 +5,7 @@
 ## 安装包获取与安装
 
 1. 核对代码后推送，下载工作流 `Windows build and Setup` 的 `DaozaiCC-Windows-x64` artifact；或在 Windows 安装 Rust/MSVC Build Tools、Windows SDK、Inno Setup 6 后运行 `./packaging/Build-Setup.ps1`。
-2. 核对 `SHA256.txt`。主包 `DaozaiCC-Setup-0.1.7-x64.exe` 无需证书；可直接运行 `daozai-cc.exe`，分发时请一并保留许可证或使用便携 ZIP。
+2. 核对 `SHA256.txt`。主包 `DaozaiCC-Setup-0.1.8-x64.exe` 无需证书；可直接运行 `daozai-cc.exe`，分发时请一并保留许可证或使用便携 ZIP。
 3. 标准普通用户运行 Setup，应无提权要求，默认安装 `%LOCALAPPDATA%\Programs\DaozaiCC`。开始菜单有入口，桌面与自启任务默认未勾选；勾选后分别核对快捷方式与 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `DaozaiCC` 值，路径正确带引号。
 4. 退出后覆盖安装、改安装位置、再次取消自启任务，核对 Run 旧值删除。升级/卸载前先在设置退出；安装器的 Restart Manager 关闭提示不应变成强杀其他进程。
 5. Windows 设置中卸载，应移除安装文件、开始菜单/所选桌面快捷方式、自启及 `HKCU\Software\Classes\AppUserModelId\DaozaiCC`，保留 `%LOCALAPPDATA%\DaozaiCC` 用户配置。重新登录后不得残留自启。
@@ -146,3 +146,16 @@ Windows CI 增加合成数据库测试：含 WAL 的副本能读新行、64 位 
 如有异常，记下时间、显示器缩放、渲染模式，保留 `%LOCALAPPDATA%\DaozaiCC\logs\follow.log` 及 `follow.previous.log`。对比 `region_kind`、`layer`、`alpha`、`hard_hidden`、`pending-hide`/`pending-shape`、`z_repair` 和左右矩形。此清单是待验收项，不是 Windows 已通过记录。
 
 <!-- 编号：8：修改；主要修改内容：列出四项实机复验及日志字段；修改目的：同步 0.1.7 的行为与验证边界；完成后简述：不改变通知激活与电源行为。 -->
+
+## 0.1.8 本机回归
+
+| 操作 | 通过条件 |
+|---|---|
+| 退出 0.1.7，在原 D 盘目录覆盖安装 `DaozaiCC-Setup-0.1.8-x64.exe` | 无需提权，保留配置、固定项和用户日志路径 |
+| 普通顶部岛：先完整展开、收回并停稳，再重复相同行为 | 左右一次到位，无中途停顿/二跳。查看 `%LOCALAPPDATA%\DaozaiCC\logs\follow.log`：学习后 `candidate=verified-region`、`cache_hit=true`、`commits=1`；`commit_ms − recognizable_ms` 目标约 50ms 以内。另看 `event_ms`、`first_region` 区分通知投递、区域晚到和提交。日志计时不是像素上屏时间，可用录屏复核。 |
+| 高面板、窄屏、展开途中反向、移到副屏/不同 DPI，或改变边距 | 新形态可以慢；左右始终完整可点，不半遮、不误藏、不闪烁。变化后不使用旧屏幕的终点 |
+| 触发岛真实隐藏、再恢复；点击已在前台的右侧应用 | 两侧迅速消失且可恢复；前台应用二次点击仍最小化 |
+| 播放音乐，分别停留在封面、文字和三个按钮，再分别点击 | 无控台、不会关掉已打开的控制中心；横条前一曲、播放/暂停、下一曲可用，点击封面/文字打开对应播放器。系统音量、静音和输出设备仍在控制中心，联网歌词开关仍在设置 |
+| 点击 Grok Bot 的自定义通知；点击省电卡 | 激活正确应用；省电显示真实状态，只打开系统设置 |
+
+<!-- 编号：9：修改；主要修改内容：增加 0.1.8 的时序、交互和覆盖安装验收；修改目的：区分模拟时间与实机观感。 -->

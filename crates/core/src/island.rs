@@ -365,10 +365,10 @@ pub fn translated_together(
 /// 上游增长时先换为预留画布，紧框在其自己的 160ms 稳定期后才可能到达。
 /// 首显/跨屏及拖动直接跟随；外形变化只在最后一个候选稳定后提交一次。
 #[derive(Default)]
-pub struct ShapeSettle {
-    pending: Option<(Rect, u64)>,
+pub struct ShapeSettle<T = Rect> {
+    pending: Option<(T, u64)>,
 }
-impl ShapeSettle {
+impl<T: Copy + Eq> ShapeSettle<T> {
     pub const QUIET_MS: u64 = 210;
     pub fn deadline(&self) -> Option<u64> {
         self.pending.map(|(_, d)| d)
@@ -376,10 +376,10 @@ impl ShapeSettle {
     pub fn observe(
         &mut self,
         now: u64,
-        current: Option<Rect>,
-        sample: Option<Rect>,
+        current: Option<T>,
+        sample: Option<T>,
         immediate: bool,
-    ) -> Option<Rect> {
+    ) -> Option<T> {
         let (Some(old), Some(next)) = (current, sample) else {
             self.pending = None;
             return sample;
@@ -503,3 +503,523 @@ mod handoff_tests {
     }
 }
 // 编号：6：修改；主要修改内容：区分透明输入窗、真实显示层和持续空区；独立合并外形交接；修改目的：真隐藏快速收起，展开不闪、不把预留画布当终点；完成后简述：90ms 隐藏复核与 210ms 几何截止分离。
+
+use crate::layout::{Positions, SideLayout, px};
+
+/// 外框被用于识别预留画布，region 缺失时仍允许原有保守摆位，但不认领终点。
+#[derive(Clone, Copy)]
+pub struct Geometry {
+    pub body: Rect,
+    pub frame: Option<Rect>,
+    pub region: Option<Rect>,
+}
+impl Geometry {
+    // 上游横向画布最少约 960×402 DIP（宽常驻条还会增长），不是可见面板尺寸。
+    fn reserved_frame(frame: Rect, dpi: u32) -> bool {
+        frame.w >= px(900., dpi) && (frame.h - px(402., dpi)).abs() <= px(3., dpi)
+    }
+    pub fn whole_canvas(self, dpi: u32) -> bool {
+        self.frame.is_some_and(|f| {
+            Self::reserved_frame(f, dpi) && self.region.is_none_or(|r| r.w >= f.w - px(4., dpi))
+        })
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct AnchorKey {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub monitor: isize,
+    pub dpi: u32,
+    pub work: Rect,
+    pub insets: [u32; 4],
+    pub offset: (i32, i32),
+}
+// 以顶部中心为锚，保存 1/64 DIP，避免 125% 等缩放下跨次开合累计像素误差。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Profile {
+    width: i32,
+    height: i32,
+    top: i32,
+}
+impl Profile {
+    fn of(r: Rect, env: SideLayout) -> Self {
+        let dip = |v: i32| (v as f64 * 6144. / env.dpi as f64).round() as i32;
+        Self {
+            width: dip(r.w),
+            height: dip(r.h),
+            top: dip(r.y - env.work.y),
+        }
+    }
+    fn at(self, anchor: Rect, env: SideLayout, shift_dip: f64) -> Rect {
+        let to_px = |v: i32| (v as f64 * env.dpi as f64 / 6144.).round() as i32;
+        let w = to_px(self.width);
+        Rect {
+            x: (2 * anchor.x + anchor.w + (shift_dip * env.dpi as f64 / 48.).round() as i32 - w)
+                .div_euclid(2),
+            y: env.work.y + to_px(self.top),
+            w,
+            h: to_px(self.height),
+        }
+    }
+    fn near(self, other: Self) -> bool {
+        self.width.abs_diff(other.width) <= 128
+            && self.height.abs_diff(other.height) <= 128
+            && self.top.abs_diff(other.top) <= 128
+    }
+    // 只加速普通顶部短条 / 常规展开面板。侧停靠、通知、极简及特别高的面板走完整避让。
+    fn phase(self) -> Option<usize> {
+        if !(-8 * 64..=32 * 64).contains(&self.top) {
+            return None;
+        }
+        match (self.width / 64, self.height / 64) {
+            (64..=400, 12..=64) => Some(0),
+            (396..=524, 76..=348) => Some(1),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Endpoint {
+    end: Profile,
+    // 经收框验证的早期 region，以及从它的中心到真正终点中心的水平 DIP 偏移。
+    early: Option<(Profile, f64)>,
+}
+#[derive(Default)]
+pub struct SideFollow {
+    key: Option<AnchorKey>,
+    settle: ShapeSettle<Positions>,
+    ends: [Option<Endpoint>; 2],
+    early: Option<Rect>,
+    fast_hold: Option<Profile>,
+    training: Option<(Profile, u64)>,
+    stable_frame: Option<Rect>,
+    crop_guard: Option<(Positions, u64)>,
+    candidate: Option<(Profile, u64)>,
+    probe: Option<(u64, u8)>,
+    conservative_read: Option<u64>,
+    last_event: Option<u64>,
+}
+#[derive(Clone, Copy)]
+pub struct Decision {
+    pub body: Rect,
+    pub source: &'static str,
+    pub cache: bool,
+}
+impl SideFollow {
+    /// 区域交接的阴影宽度差不是反向开合。仅已识别的两种状态才标记方向。
+    pub fn direction(old: Rect, next: Rect, env: SideLayout) -> i32 {
+        Profile::of(next, env)
+            .phase()
+            .zip(Profile::of(old, env).phase())
+            .map_or(0, |(to, from)| to as i32 - from as i32)
+    }
+    pub fn context(&mut self, key: AnchorKey) {
+        if self.key != Some(key) {
+            *self = Self {
+                key: Some(key),
+                ..Default::default()
+            };
+        }
+    }
+    pub fn deadline(&self) -> Option<u64> {
+        self.settle
+            .deadline()
+            .into_iter()
+            .chain(self.conservative_read)
+            .chain(self.crop_guard.map(|(_, t)| t))
+            .chain(self.probe.map(|(t, i)| t + if i == 0 { 20 } else { 45 }))
+            .min()
+    }
+    pub fn settling(&self) -> bool {
+        self.settle.deadline().is_some() || self.crop_guard.is_some() || self.candidate.is_some()
+    }
+    pub fn interrupt(&mut self) {
+        self.conservative_read = None;
+        self.crop_guard = None;
+        self.probe = None;
+        self.last_event = None;
+        self.settle = Default::default();
+        self.early = None;
+        self.candidate = None;
+        self.fast_hold = None;
+        self.training = None;
+    }
+    pub fn missing(&mut self, now: u64, event: bool) {
+        self.crop_guard = None;
+        self.settle = Default::default();
+        self.candidate = None;
+        self.probes(now, event);
+    }
+    fn probes(&mut self, now: u64, start: bool) {
+        if self.conservative_read.is_some_and(|at| now >= at) {
+            self.conservative_read = None;
+        }
+        // 以相邻 WinEvent 的间隔划分事件簇，而非定期重置配额；连续事件不会再开两次尾读。
+        let fresh = start
+            && self
+                .last_event
+                .is_none_or(|at| now.saturating_sub(at) >= ShapeSettle::<Positions>::QUIET_MS);
+        if start {
+            self.last_event = Some(now);
+        }
+        if let Some((at, i)) = self.probe {
+            if now >= at + 45 {
+                self.probe = None;
+                // 两次快读只见旧区域时回到原保守截止。这里只约一次，避免直接掉到 5 秒维护。
+                let quiet = at + ShapeSettle::<Positions>::QUIET_MS;
+                if now < quiet && !self.settling() {
+                    self.conservative_read = Some(quiet);
+                }
+            } else if i == 0 && now >= at + 20 {
+                self.probe = Some((at, 1));
+            }
+        } else if fresh && !self.settling() {
+            self.probe = Some((now, 0));
+        }
+    }
+    pub fn observe(
+        &mut self,
+        now: u64,
+        old: Option<Rect>,
+        g: Geometry,
+        env: SideLayout,
+        immediate: bool,
+        event: bool,
+    ) -> Decision {
+        let next = g.body;
+        let decision = |body, source, cache| Decision {
+            body,
+            source,
+            cache,
+        };
+        let Some(old) = old else {
+            self.interrupt();
+            self.training = Some((Profile::of(next, env), now));
+            self.stable_frame = g.frame;
+            return decision(next, "show", false);
+        };
+        let op = Profile::of(old, env);
+        let np = Profile::of(next, env);
+        let centered = (old.x + old.w / 2).abs_diff(next.x + next.w / 2) <= px(4., env.dpi) as u32;
+        let reserve = g
+            .frame
+            .is_some_and(|f| Geometry::reserved_frame(f, env.dpi));
+        let cover = g.whole_canvas(env.dpi);
+        // 清除不再属于顶部停靠的学习记录；仅遇到全画布交接不能推断停靠方向改变。
+        if !reserve
+            && (np.top > 32 * 64
+                || np.top < -8 * 64
+                || next.x <= env.work.x + px(4., env.dpi)
+                || next.right() >= env.work.right() - px(4., env.dpi))
+        {
+            self.ends = [None; 2];
+            self.fast_hold = None;
+            self.early = None;
+        }
+        if immediate && !cover {
+            self.interrupt();
+            self.training = Some((Profile::of(next, env), now));
+            self.stable_frame = g.frame;
+            return decision(next, "translation/screen", false);
+        }
+        let wake_start = self.probe.map(|(at, _)| at);
+        self.probes(now, event);
+        if cover {
+            self.crop_guard = None;
+            self.settle = Default::default();
+            self.candidate = None;
+            return decision(old, "reserve-canvas", false);
+        }
+        let has_region = g.region.is_some_and(|r| {
+            usable_size(r, env.dpi)
+                && next.x >= r.x
+                && next.y >= r.y
+                && next.right() <= r.right()
+                && next.bottom() <= r.bottom()
+        });
+        let a = env.project(old);
+        let b = env.project(next);
+        if a == b {
+            self.early = None;
+            self.crop_guard = None;
+            self.settle = Default::default();
+            self.candidate = None;
+            // 仅碰到原样本时，位置事件可能早于 region；几何不同但输出相同不需补读。
+            if old != next {
+                self.conservative_read = None;
+                self.probe = None;
+            }
+            let since = match self.training {
+                Some((p, t)) if p.near(np) => t,
+                _ => now,
+            };
+            self.training = has_region.then_some((np, since));
+            if let Some(i) = np.phase()
+                && has_region
+                && env.fits_top(next)
+                && now.saturating_sub(since) >= ShapeSettle::<Positions>::QUIET_MS
+                && self.ends[i].is_none_or(|p| !p.end.near(np))
+            {
+                self.ends[i] = Some(Endpoint {
+                    end: np,
+                    early: None,
+                });
+            }
+            if !reserve || self.stable_frame.is_none() {
+                self.stable_frame = g.frame;
+            }
+
+            if self.fast_hold.is_some() && has_region && !reserve && old == next {
+                self.fast_hold = None;
+                self.conservative_read = None;
+                self.probe = None;
+            }
+            return decision(next, "same-placement", false);
+        }
+        self.conservative_read = None; // 已有新候选，接下来的复核由候选自己的截止负责。
+        if self.fast_hold.is_some_and(|early| {
+            has_region && centered && early.near(np) && env.fits_top(old) && env.fits_top(next)
+        }) {
+            self.probe = None;
+            return decision(old, "verified-handoff", true);
+        }
+        if let (Some(from), Some(to)) = (op.phase(), np.phase())
+            && from != to
+            && centered
+            && has_region
+            && let (Some(origin), Some(dest)) = (self.ends[from], self.ends[to])
+            && origin.end.near(op)
+            && (dest.end.near(np) || dest.early.is_some_and(|(p, _)| p.near(np)))
+        {
+            let target = dest
+                .early
+                .filter(|(p, _)| p.near(np) && (reserve || !dest.end.near(np)))
+                .map_or(next, |(_, shift)| dest.end.at(next, env, shift));
+            if env.fits_top(target) && env.fits_top(next) {
+                self.crop_guard = None;
+                self.settle = Default::default();
+                // 区域在第二次尾读才出现时不续开新一轮；严格命中已学习的方向和尺寸即可提交。
+                let start = wake_start.or(self.probe.map(|(at, _)| at)).unwrap_or(now);
+                let since = match self.candidate {
+                    Some((p, t)) if p.near(np) => t,
+                    _ => start,
+                };
+                self.candidate = Some((np, since));
+                if now.saturating_sub(since) >= 20 {
+                    self.interrupt();
+                    self.training = Some((Profile::of(next, env), now));
+                    self.fast_hold = Some(np);
+                    if !reserve && dest.end.near(np) {
+                        self.stable_frame = g.frame;
+                    }
+                    return decision(target, "verified-region", true);
+                }
+                if self.probe.is_none() {
+                    self.probe = Some((now, 0));
+                }
+                return decision(old, "verify-cache", false);
+            }
+        }
+        self.candidate = None;
+        // 已验证紧框的岛先恢复大画布，或在未收紧的旧外框内先缩小 region。
+        // 即使这块 region 在上游 160ms 收框前停留超过 210ms，也不能先提交它。
+        // 若运行中真的改为固定画布，留一个有界慢路径，只接纳持续有效的内区，绝不接纳整块画布。
+        let handoff = self.stable_frame.is_some_and(|f| {
+            !Geometry::reserved_frame(f, env.dpi)
+                && (reserve
+                    || Some(f) == g.frame
+                        && op.phase() == Some(1)
+                        && np.phase() == Some(0)
+                        && next.w < old.w - px(16., env.dpi))
+        });
+        if handoff && has_region {
+            if centered && op.phase() != np.phase() {
+                self.early = Some(next);
+            }
+            let until = match self.crop_guard {
+                Some((p, t)) if p == b => t,
+                _ => now + 900,
+            };
+            self.crop_guard = Some((b, until));
+            self.settle = Default::default();
+            if now < until {
+                return decision(old, "crop-handoff", false);
+            }
+        } else {
+            self.crop_guard = None;
+            if self.settle.observe(now, Some(a), Some(b), false) != Some(b) {
+                return decision(old, "quiet-placement", false);
+            }
+        }
+        if let Some(i) = np.phase()
+            && has_region
+            && env.fits_top(next)
+        {
+            self.ends[i] = Some(Endpoint {
+                end: np,
+                early: self.early.and_then(|r| {
+                    let p = Profile::of(r, env);
+                    (p.phase() == Some(i)).then_some((
+                        p,
+                        ((next.x - r.x) * 2 + next.w - r.w) as f64 * 48. / env.dpi as f64,
+                    ))
+                }),
+            });
+        }
+        self.interrupt();
+        self.training = Some((Profile::of(next, env), now));
+        self.stable_frame = g.frame;
+        decision(next, "stable-placement", false)
+    }
+}
+// 编号：7：修改；主要修改内容：按双侧投影稳定，分开记录普通顶部开合终点，20/45ms 有限复核；修改目的：快速重访且不把整块透明画布当作位置。
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    const WORK: Rect = Rect {
+        x: -960,
+        y: 0,
+        w: 1920,
+        h: 1080,
+    };
+    const ENV: SideLayout = SideLayout {
+        work: WORK,
+        dpi: 96,
+        offset: (0, 0),
+        count: 3,
+        apps: 8,
+        music: true,
+    };
+    const fn r(w: i32, h: i32) -> Rect {
+        Rect {
+            x: -w / 2,
+            y: 0,
+            w,
+            h,
+        }
+    }
+    const SMALL: Rect = r(180, 36);
+    const OPEN: Rect = r(456, 182);
+    const EARLY: Rect = Rect {
+        x: -253,
+        ..r(510, 190)
+    }; // 阴影使中心比最终紧框偏右 2px。
+    const FRAME: Rect = Rect {
+        x: -320,
+        y: 0,
+        w: 960,
+        h: 402,
+    };
+    fn geometry(body: Rect, frame: Rect) -> Geometry {
+        Geometry {
+            body,
+            frame: Some(frame),
+            region: Some(body),
+        }
+    }
+    fn read(
+        s: &mut SideFollow,
+        t: u64,
+        old: Rect,
+        next: Rect,
+        frame: Rect,
+        event: bool,
+    ) -> Decision {
+        s.observe(t, Some(old), geometry(next, frame), ENV, false, event)
+    }
+    #[test]
+    fn shadow_or_height_keeps_pending_projection_deadline() {
+        let mut s = SideFollow::default();
+        let taller = r(456, 330);
+        assert_eq!(read(&mut s, 0, SMALL, OPEN, OPEN, true).body, SMALL);
+        assert_eq!(read(&mut s, 180, SMALL, taller, taller, false).body, SMALL);
+        assert_eq!(s.deadline(), Some(210));
+        assert_eq!(read(&mut s, 210, SMALL, taller, taller, false).body, taller);
+        let equal = read(&mut s, 220, taller, OPEN, OPEN, true);
+        assert_eq!(equal.source, "same-placement");
+        assert_eq!(s.deadline(), None);
+        // 同样改变高度，若屏边空间不足导致避让行变化，不能直接等同。
+        let narrow = SideLayout {
+            work: r(440, 900),
+            ..ENV
+        };
+        assert_ne!(narrow.project(OPEN), narrow.project(taller));
+    }
+    fn trained() -> SideFollow {
+        let mut s = SideFollow::default();
+        s.observe(0, None, geometry(SMALL, SMALL), ENV, false, false);
+        read(&mut s, 300, SMALL, SMALL, SMALL, false);
+        assert_eq!(
+            read(&mut s, 400, SMALL, FRAME, FRAME, true).source,
+            "reserve-canvas"
+        );
+        for ms in [420, 445, 670, 950] {
+            assert_eq!(read(&mut s, ms, SMALL, EARLY, FRAME, false).body, SMALL);
+        }
+        assert_eq!(read(&mut s, 1020, SMALL, OPEN, OPEN, true).body, SMALL);
+        assert_eq!(read(&mut s, 1230, SMALL, OPEN, OPEN, false).body, OPEN);
+        s
+    }
+    #[test]
+    fn learned_open_and_close_commit_once_with_late_region() {
+        let mut s = trained();
+        assert_eq!(read(&mut s, 2000, OPEN, SMALL, SMALL, true).body, OPEN);
+        assert_eq!(s.deadline(), Some(2020));
+        let close = read(&mut s, 2020, OPEN, SMALL, SMALL, false);
+        assert!(close.cache);
+        assert_eq!(close.body, SMALL);
+        assert_eq!(s.deadline(), None);
+        read(&mut s, 3000, SMALL, FRAME, FRAME, true);
+        read(&mut s, 3020, SMALL, FRAME, FRAME, false);
+        let open = read(&mut s, 3045, SMALL, EARLY, FRAME, false);
+        assert!(open.cache);
+        assert_eq!(open.body, OPEN);
+        assert_eq!(s.deadline(), None);
+        assert_eq!(read(&mut s, 3325, OPEN, EARLY, FRAME, false).body, OPEN);
+        assert_eq!(read(&mut s, 3660, OPEN, OPEN, OPEN, true).body, OPEN);
+        assert_eq!(s.deadline(), None);
+    }
+    #[test]
+    fn entire_canvas_and_missing_geometry_never_become_endpoints_or_frame_loops() {
+        let mut s = trained();
+        for (t, due) in [
+            (2000, Some(2020)),
+            (2020, Some(2045)),
+            (2045, Some(2210)),
+            (2210, None),
+            (5000, None),
+        ] {
+            assert_eq!(read(&mut s, t, OPEN, FRAME, FRAME, t == 2000).body, OPEN);
+            assert_eq!(s.deadline(), due);
+        }
+        s.missing(6000, true);
+        s.missing(6020, false);
+        s.missing(6045, false);
+        assert_eq!(s.deadline(), Some(6210));
+        s.missing(6210, false);
+        assert_eq!(s.deadline(), None);
+    }
+    #[test]
+    fn a_new_context_or_ambiguous_region_does_not_use_known_endpoints() {
+        let mut s = trained();
+        let mut unknown = geometry(SMALL, SMALL);
+        unknown.region = None;
+        assert!(!s.observe(2000, Some(OPEN), unknown, ENV, false, true).cache);
+        s.context(AnchorKey {
+            hwnd: 2,
+            pid: 1,
+            monitor: 1,
+            dpi: 96,
+            work: WORK,
+            insets: [0; 4],
+            offset: (0, 0),
+        });
+        for t in [3000, 3020, 3045] {
+            let d = read(&mut s, t, OPEN, SMALL, SMALL, t == 3000);
+            assert_eq!(d.body, OPEN);
+            assert!(!d.cache);
+        }
+    }
+}
+// 编号：8：新增；主要修改内容：回放晚到区域、双向缓存命中、换目标及高展开避让；修改目的：在非 Windows 上验证单次提交与有限唤醒。
