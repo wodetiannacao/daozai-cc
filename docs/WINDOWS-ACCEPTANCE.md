@@ -5,7 +5,7 @@
 ## 安装包获取与安装
 
 1. 核对代码后推送，下载工作流 `Windows build and Setup` 的 `DaozaiCC-Windows-x64` artifact；或在 Windows 安装 Rust/MSVC Build Tools、Windows SDK、Inno Setup 6 后运行 `./packaging/Build-Setup.ps1`。
-2. 核对 `SHA256.txt`。主包 `DaozaiCC-Setup-0.1.8-x64.exe` 无需证书；可直接运行 `daozai-cc.exe`，分发时请一并保留许可证或使用便携 ZIP。
+2. 核对 `SHA256.txt`。主包 `DaozaiCC-Setup-0.1.9-x64.exe` 无需证书；可直接运行 `daozai-cc.exe`，分发时请一并保留许可证或使用便携 ZIP。
 3. 标准普通用户运行 Setup，应无提权要求，默认安装 `%LOCALAPPDATA%\Programs\DaozaiCC`。开始菜单有入口，桌面与自启任务默认未勾选；勾选后分别核对快捷方式与 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `DaozaiCC` 值，路径正确带引号。
 4. 退出后覆盖安装、改安装位置、再次取消自启任务，核对 Run 旧值删除。升级/卸载前先在设置退出；安装器的 Restart Manager 关闭提示不应变成强杀其他进程。
 5. Windows 设置中卸载，应移除安装文件、开始菜单/所选桌面快捷方式、自启及 `HKCU\Software\Classes\AppUserModelId\DaozaiCC`，保留 `%LOCALAPPDATA%\DaozaiCC` 用户配置。重新登录后不得残留自启。
@@ -159,3 +159,12 @@ Windows CI 增加合成数据库测试：含 WAL 的副本能读新行、64 位 
 | 点击 Grok Bot 的自定义通知；点击省电卡 | 激活正确应用；省电显示真实状态，只打开系统设置 |
 
 <!-- 编号：9：修改；主要修改内容：增加 0.1.8 的时序、交互和覆盖安装验收；修改目的：区分模拟时间与实机观感。 -->
+
+## 0.1.9 本机回归
+
+1. 退出旧进程，核对 SHA256 后用 `DaozaiCC-Setup-0.1.9-x64.exe` 覆盖 D 盘原目录。确认版本 0.1.9，不需提权，配置保留。
+2. Windows 缩放 200%，保留原岛仔大小；播放音乐并显示右栏。冷启动后普通顶部岛分别展开、收回各 **至少 20 次**，每次留够观察时间，含长时间展开。同步录屏，看岛开始变形至两侧实际离开遮挡区，而不是只算按钮挪了 1px。
+3. 检查 `%LOCALAPPDATA%\DaozaiCC\logs\follow.log` 及上一份轮转日志。按同一目标的 `seq` 分组，结合操作/录像，按 `direction=out/in` 分开计算。`event_ms` 是分组起始系统毫秒（`first_source` 对照真实 WinEvent，维护/复核单列），`ui_sample_ms` 是 UI 取样；比较 `first_region` 与 `first_trusted`。`candidate=trusted-out/in` 不要求 `cache_hit=true`；用 `scale_basis`、`scale`、`cache_reason`、`candidate_sides`、`collision_old_new_px2` 判断画布、候选与避让效果。
+4. 每组只取一个 `first_effective_elapsed_ms`（`first_effective_ms − event_ms`），首次有效移动目标 **P50 ≤20ms、P95 ≤50ms**，是工程目标，尚待 Windows 实测。需移动但始终无值的组单列为漏让，不算作 0ms 或静默剔除。对照最后变化的 `last_trusted` 与 `final_commit_ms`、实际矩形和 `commits`；若尾差已忽略，最后提交可早于最后区域。`events_merged` 是岛事件合并数，`log_rows_skipped` 是限流/队列省略行数。不得用异步写盘的 Unix 时间估计上屏时间。
+5. `718↔716` 的 **1px 往返移动为 0**。测试高展开、窄屏、快速反向、切屏/DPI、真隐藏与恢复，要求不半遮、不闪、无二跳，两侧完整可点；真隐藏约 90ms 复核。无空闲帧采样。
+6. 回归横条三键与封面（无悬停控台）、右侧图标二次点击最小化、Grok Bot 通知点击激活、省电显示真实状态并只打开设置。

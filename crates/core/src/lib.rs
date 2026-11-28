@@ -4,6 +4,7 @@ pub mod brightness;
 pub mod cache;
 pub mod config;
 pub mod devices;
+pub mod follow_trace;
 pub mod interaction;
 pub mod island;
 pub mod layout;
@@ -42,3 +43,5 @@ pub mod toast_payload;
 // 主要修改内容：导出亮度匹配、通知激活身份及歌词时间轴。
 // 修改目的：0.1.4关键策略可跨平台回归。
 // 完成后简述：无Windows或网络测试依赖。
+
+// 编号：7：修改；主要修改内容：导出跟随诊断计量；修改目的：允许 Linux 回放验证同一套耗时口径。

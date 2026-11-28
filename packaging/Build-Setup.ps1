@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.8',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.9',
     [string]$IsccPath
 )
 $ErrorActionPreference = 'Stop'
@@ -90,3 +90,5 @@ try {
 # 编号：8：修改；主要修改内容：同步 0.1.7 版本；修改目的：交付跟随、显隐和应用图标修复；完成后简述：沿用原 AppId 和安装路径。
 
 # 编号：9：修改；主要修改内容：同步 0.1.8；修改目的：交付跟随加速和音乐横条交互更新。
+
+# 编号：10：修改；主要修改内容：同步 0.1.9；修改目的：交付可信区域让位与像素尾差修复，保持安装身份不变。

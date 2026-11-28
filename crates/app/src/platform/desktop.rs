@@ -50,17 +50,27 @@ unsafe extern "system" fn foreground_location(
     _: u32,
     _: u32,
 ) {
-    if object != OBJID_WINDOW.0
-        || child != 0
-        || w.0 as isize != FG.load(Ordering::Acquire)
-        || GetForegroundWindow() != w
-    {
+    if object != OBJID_WINDOW.0 || child != 0 || w.0 as isize != FG.load(Ordering::Acquire) {
         return;
     }
-    let now = covers_monitor(w);
     let sink = SINK.load(Ordering::Acquire);
-    if COVERS.swap(now, Ordering::AcqRel) != now && sink != 0 {
-        let _ = PostMessageW(Some(hwnd(sink)), FULLSCREEN_EDGE, WPARAM(0), LPARAM(0));
+    if sink != 0
+        && !FG_POSTED.swap(true, Ordering::AcqRel)
+        && PostMessageW(Some(hwnd(sink)), FULLSCREEN_EDGE, WPARAM(0), LPARAM(0)).is_err()
+    {
+        FG_POSTED.store(false, Ordering::Release);
+    }
+}
+static FG_POSTED: AtomicBool = AtomicBool::new(false);
+pub fn fullscreen_changed() -> bool {
+    unsafe {
+        FG_POSTED.store(false, Ordering::Release);
+        let w = GetForegroundWindow();
+        if w.is_invalid() || w.0 as isize != FG.load(Ordering::Acquire) {
+            return false;
+        }
+        let covers = covers_monitor(w);
+        COVERS.swap(covers, Ordering::AcqRel) != covers
     }
 }
 pub const DIRTY_MESSAGE: u32 = WM_APP + 10;
@@ -171,13 +181,52 @@ pub fn above_island(side: HWND, island: HWND, topmost: bool) -> Option<HWND> {
     }
     None
 }
-type TimedEvent = (u32, isize, u32);
+#[derive(Clone, Copy)]
+pub struct TimedEvent {
+    pub kind: u32,
+    pub raw: isize,
+    pub first: u32,
+    pub count: u32,
+    window_object: bool,
+}
 static PENDING: Mutex<(Vec<TimedEvent>, bool)> = Mutex::new((Vec::new(), false));
 pub fn take_events() -> (Vec<TimedEvent>, bool) {
-    // 先清除合并标志；并发到达的事件会再发消息，不能丢失唤醒。
     POSTED.store(false, Ordering::Release);
-    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    std::mem::take(&mut *pending)
+    std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()))
+}
+impl TimedEvent {
+    // 类名、进程以及窗口树只在消费事件的 UI 线程核实。
+    pub fn relevant(self) -> bool {
+        unsafe {
+            let w = hwnd(self.raw);
+            let event = self.kind;
+            if is_island_event(w) {
+                return true;
+            }
+            if !self.window_object
+                || matches!(event, EVENT_OBJECT_REORDER | EVENT_OBJECT_STATECHANGE)
+            {
+                return false;
+            }
+            let toast_class = || {
+                ["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"]
+                    .contains(&class(w).as_str())
+            };
+            if event == EVENT_OBJECT_LOCATIONCHANGE {
+                let mut pid = 0;
+                GetWindowThreadProcessId(w, Some(&mut pid));
+                return SHELL_PIDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&pid)
+                    && toast_class();
+            }
+            event == EVENT_SYSTEM_FOREGROUND
+                || event == EVENT_OBJECT_DESTROY
+                || GetAncestor(w, GA_ROOT) == w
+                || toast_class()
+        }
+    }
 }
 pub struct Hooks {
     global: Vec<HWINEVENTHOOK>,
@@ -388,18 +437,13 @@ unsafe extern "system" fn event(
     _: u32,
     event_ms: u32,
 ) {
+    let raw = window.0 as isize;
+    // 订阅均带 WINEVENT_SKIPOWNPROCESS；回调不查询 HWND。
     if window.is_invalid()
         || event >= EVENT_OBJECT_CREATE
-            && ((object != OBJID_WINDOW.0
-                && !(object == OBJID_CLIENT.0 && is_island_event(window)))
+            && ((object != OBJID_WINDOW.0 && object != OBJID_CLIENT.0)
                 || child != CHILDID_SELF as i32)
     {
-        return;
-    }
-    // 即使未来增加没有 SKIPOWNPROCESS 的订阅，也不能把自己的布局送回跟随。
-    let mut source_pid = 0;
-    GetWindowThreadProcessId(window, Some(&mut source_pid));
-    if source_pid == GetCurrentProcessId() {
         return;
     }
     if !matches!(
@@ -420,47 +464,60 @@ unsafe extern "system" fn event(
     ) {
         return;
     }
-    if event == EVENT_OBJECT_REORDER && !is_island_event(window) {
-        return;
-    }
-    if [EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_STATECHANGE].contains(&event)
-        && !is_island_event(window)
-    {
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        if event == EVENT_OBJECT_STATECHANGE
-            || !SHELL_PIDS
+    let sink = SINK.load(Ordering::Relaxed);
+    if sink != 0 {
+        let window_object = event < EVENT_OBJECT_CREATE || object == OBJID_WINDOW.0;
+        // 过滤无关客户端噪声；子窗口几何仍可通过目标 PID 订阅入队。
+        let known = raw == ISLAND.load(Ordering::Acquire)
+            || LAYERS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(&pid)
-            || !["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"]
-                .contains(&class(window).as_str())
+                .contains(&raw);
+        if !window_object
+            && !known
+            && !matches!(
+                event,
+                EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_REORDER | EVENT_OBJECT_STATECHANGE
+            )
         {
             return;
         }
-    }
-    if event != EVENT_SYSTEM_FOREGROUND
-        && event != EVENT_OBJECT_DESTROY
-        && !is_island_event(window)
-        && GetAncestor(window, GA_ROOT) != window
-        && !["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"]
-            .contains(&class(window).as_str())
-    {
-        return;
-    }
-    let sink = SINK.load(Ordering::Relaxed);
-    if sink != 0 {
         {
             let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-            if !pending
+            if let Some(e) = pending
                 .0
-                .iter()
-                .any(|&(k, w, _)| k == event && w == window.0 as isize)
+                .iter_mut()
+                .find(|e| e.kind == event && e.raw == raw)
             {
+                if (event_ms.wrapping_sub(e.first) as i32) < 0 {
+                    e.first = event_ms;
+                }
+                e.count = e.count.saturating_add(1);
+                e.window_object |= window_object;
+            } else {
+                let entry = TimedEvent {
+                    kind: event,
+                    raw,
+                    first: event_ms,
+                    count: 1,
+                    window_object,
+                };
                 if pending.0.len() < 128 {
-                    pending.0.push((event, window.0 as isize, event_ms));
+                    pending.0.push(entry);
                 } else {
                     pending.1 = true;
+                    // 在无关桌面事件突发时仍为已确认的岛留出位置。
+                    if known
+                        && let Some(slot) = pending.0.iter_mut().rev().find(|e| {
+                            e.raw != ISLAND.load(Ordering::Acquire)
+                                && !LAYERS
+                                    .lock()
+                                    .unwrap_or_else(|v| v.into_inner())
+                                    .contains(&e.raw)
+                        })
+                    {
+                        *slot = entry;
+                    }
                 }
             }
         }
@@ -532,6 +589,7 @@ pub struct IslandAnchor {
     pub cloak: Option<u32>,
     pub alpha: Option<u8>,
     pub region_kind: i32,
+    pub region_clipped: bool,
     pub display: Option<DisplayPeer>,
     pub topmost: bool,
     pub body: Option<Rect>,
@@ -539,7 +597,7 @@ pub struct IslandAnchor {
 impl IslandAnchor {
     pub fn diagnostic(&self) -> String {
         format!(
-            "hwnd={:x} pid={} layer={:?} visible={} iconic={} cloak={:?} alpha={:?} hard_hidden={:?} actual={:?} dwm={:?} region_kind={} region={:?} body={:?} work={:?} monitor={:x} dpi={}",
+            "hwnd={:x} pid={} layer={:?} visible={} iconic={} cloak={:?} alpha={:?} hard_hidden={:?} actual={:?} dwm={:?} region_kind={} clipped={} region={:?} body={:?} work={:?} monitor={:x} dpi={}",
             self.hwnd,
             self.pid,
             self.display,
@@ -551,6 +609,7 @@ impl IslandAnchor {
             self.actual,
             self.dwm,
             self.region_kind,
+            self.region_clipped,
             self.region,
             self.body,
             self.work,
@@ -580,6 +639,9 @@ pub fn island_anchor(window: HWND) -> IslandAnchor {
         let mut box_rect = RECT::default();
         let bounded = GetRgnBox(handle, &mut box_rect);
         let _ = DeleteObject(handle.into());
+        let region_clipped = actual.is_some_and(|r| {
+            box_rect.left < 0 || box_rect.top < 0 || box_rect.right > r.w || box_rect.bottom > r.h
+        });
         let region = actual.and_then(|r| {
             // 裁剪交接的本地区域可能越过客户框；只保留与当前 HWND 的交集，绝不跳到预留画布。
             box_rect.left = box_rect.left.max(0);
@@ -661,6 +723,7 @@ pub fn island_anchor(window: HWND) -> IslandAnchor {
             cloak,
             alpha,
             region_kind: kind.0,
+            region_clipped,
             topmost: style & WS_EX_TOPMOST.0 != 0,
             body: None,
         }
@@ -1073,3 +1136,5 @@ pub fn activate_detailed(window: &AppWindow, mut log: impl FnMut(&str)) -> bool 
 // 编号：6：修改；主要修改内容：关联同线程分层显示窗、识别空区域、按相对层级摆位，点击时核验前台 PID；修改目的：区分隐藏与合成交接；完成后简述：只移动自家浮层，最小化仅作用于用户点击的应用。
 
 // 编号：7：修改；主要修改内容：合并窗口事件时保留首个系统时间戳；修改目的：可诊断投递延迟，不增加钩子。
+
+// 编号：8：修改；主要修改内容：WinEvent 回调仅按来源入有界队列，保留最早时间和合并数；修改目的：先交付岛事件，跨进程过滤与读取留给 UI。

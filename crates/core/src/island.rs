@@ -515,12 +515,31 @@ pub struct Geometry {
 }
 impl Geometry {
     // 上游横向画布最少约 960×402 DIP（宽常驻条还会增长），不是可见面板尺寸。
+    // 上游的岛尺寸为 80–140%，步进 5%。同时核对高度和宽高关系；只校准岛，不缩放控件。
+    pub fn canvas_scale(frame: Rect, dpi: u32) -> Option<f64> {
+        let os = dpi.max(96) as f64 / 96.;
+        let steps = (f64::from(frame.h) / (402. * os) * 20.).round();
+        let scale = os * steps / 20.;
+        ((16. ..=28.).contains(&steps)
+            && (f64::from(frame.h) - 402. * scale).abs() <= 3. * scale
+            && f64::from(frame.w) >= 900. * scale)
+            .then_some(scale)
+    }
     fn reserved_frame(frame: Rect, dpi: u32) -> bool {
-        frame.w >= px(900., dpi) && (frame.h - px(402., dpi)).abs() <= px(3., dpi)
+        Self::canvas_scale(frame, dpi).is_some()
+    }
+    fn evidenced(self, dpi: u32) -> bool {
+        self.frame
+            .zip(self.region)
+            .is_some_and(|(f, r)| usable_size(r, dpi) && f.contains(r) && r.contains(self.body))
     }
     pub fn whole_canvas(self, dpi: u32) -> bool {
         self.frame.is_some_and(|f| {
-            Self::reserved_frame(f, dpi) && self.region.is_none_or(|r| r.w >= f.w - px(4., dpi))
+            Self::reserved_frame(f, dpi)
+                && (!self.evidenced(dpi)
+                    || self
+                        .region
+                        .is_none_or(|r| r.w >= f.w - px(4., dpi) && r.h >= f.h - px(4., dpi)))
         })
     }
 }
@@ -567,11 +586,12 @@ impl Profile {
             && self.top.abs_diff(other.top) <= 128
     }
     // 只加速普通顶部短条 / 常规展开面板。侧停靠、通知、极简及特别高的面板走完整避让。
-    fn phase(self) -> Option<usize> {
+    fn phase(self, island_zoom: f64) -> Option<usize> {
         if !(-8 * 64..=32 * 64).contains(&self.top) {
             return None;
         }
-        match (self.width / 64, self.height / 64) {
+        let logical = |v| (f64::from(v) / (64. * island_zoom)).floor() as i32;
+        match (logical(self.width), logical(self.height)) {
             (64..=400, 12..=64) => Some(0),
             (396..=524, 76..=348) => Some(1),
             _ => None,
@@ -598,20 +618,29 @@ pub struct SideFollow {
     probe: Option<(u64, u8)>,
     conservative_read: Option<u64>,
     last_event: Option<u64>,
+    last_output: Option<Positions>,
 }
 #[derive(Clone, Copy)]
 pub struct Decision {
     pub body: Rect,
     pub source: &'static str,
     pub cache: bool,
+    pub cache_reason: &'static str,
+    pub trusted: bool,
 }
 impl SideFollow {
-    /// 区域交接的阴影宽度差不是反向开合。仅已识别的两种状态才标记方向。
-    pub fn direction(old: Rect, next: Rect, env: SideLayout) -> i32 {
-        Profile::of(next, env)
-            .phase()
-            .zip(Profile::of(old, env).phase())
-            .map_or(0, |(to, from)| to as i32 - from as i32)
+    /// 用相对已摆位的宽度方向分组；整数像素的边缘尾差不另算一次开合。
+    pub fn direction(old: Rect, next: Rect) -> i32 {
+        if old.w.abs_diff(next.w) > 4 {
+            (next.w - old.w).signum()
+        } else if old.h.abs_diff(next.h) > 4 {
+            (next.h - old.h).signum()
+        } else {
+            0
+        }
+    }
+    pub fn placed(&mut self, actual: Option<Positions>) {
+        self.last_output = actual;
     }
     pub fn context(&mut self, key: AnchorKey) {
         if self.key != Some(key) {
@@ -687,24 +716,54 @@ impl SideFollow {
         event: bool,
     ) -> Decision {
         let next = g.body;
-        let decision = |body, source, cache| Decision {
-            body,
-            source,
-            cache,
-        };
-        let Some(old) = old else {
-            self.interrupt();
-            self.training = Some((Profile::of(next, env), now));
-            self.stable_frame = g.frame;
-            return decision(next, "show", false);
-        };
-        let op = Profile::of(old, env);
-        let np = Profile::of(next, env);
-        let centered = (old.x + old.w / 2).abs_diff(next.x + next.w / 2) <= px(4., env.dpi) as u32;
+        let zoom = g
+            .frame
+            .and_then(|f| Geometry::canvas_scale(f, env.dpi))
+            .unwrap_or(env.dpi as f64 / 96.)
+            * 96.
+            / env.dpi as f64;
         let reserve = g
             .frame
             .is_some_and(|f| Geometry::reserved_frame(f, env.dpi));
         let cover = g.whole_canvas(env.dpi);
+        let has_region = g.evidenced(env.dpi) && !cover;
+        let np = Profile::of(next, env);
+        let cache_reason = match np.phase(zoom) {
+            _ if !has_region => "no-region-evidence",
+            None => "unclassified-shape",
+            Some(i) => match self.ends[i] {
+                None => "untrained",
+                Some(end) if !end.end.near(np) => "different-profile",
+                _ => "no-verified-transition",
+            },
+        };
+        let decision = |body, source, cache| Decision {
+            body,
+            source,
+            cache,
+            cache_reason: if cache { "hit" } else { cache_reason },
+            trusted: has_region
+                && matches!(
+                    source,
+                    "trusted-out"
+                        | "trusted-in"
+                        | "trusted-layout"
+                        | "pixel-deadband"
+                        | "verified-region"
+                        | "stable-placement"
+                        | "show"
+                        | "same-placement"
+                        | "translation/screen"
+                ),
+        };
+        let Some(old) = old else {
+            self.interrupt();
+            self.training = Some((np, now));
+            self.stable_frame = g.frame;
+            return decision(next, "show", false);
+        };
+        let op = Profile::of(old, env);
+        let centered = (old.x + old.w / 2).abs_diff(next.x + next.w / 2) <= px(4., env.dpi) as u32;
         // 清除不再属于顶部停靠的学习记录；仅遇到全画布交接不能推断停靠方向改变。
         if !reserve
             && (np.top > 32 * 64
@@ -716,29 +775,67 @@ impl SideFollow {
             self.fast_hold = None;
             self.early = None;
         }
-        if immediate && !cover {
+        let wake_start = self.probe.map(|(at, _)| at);
+        if cover || !has_region && (reserve || next.w < old.w || next.h < old.h) {
+            self.missing(now, event);
+            return decision(
+                old,
+                if cover {
+                    "reserve-canvas"
+                } else {
+                    "unproven-region"
+                },
+                false,
+            );
+        }
+        self.probes(now, event);
+        let a = env.project(old);
+        let b = env.project(next);
+        let comparable = self.last_output == Some(a);
+        if old != next && a != b && comparable && has_region && a.within_deadband(b, next, env) {
             self.interrupt();
-            self.training = Some((Profile::of(next, env), now));
+            return decision(old, "pixel-deadband", false);
+        }
+        if immediate {
+            self.interrupt();
+            self.training = Some((np, now));
             self.stable_frame = g.frame;
             return decision(next, "translation/screen", false);
         }
-        let wake_start = self.probe.map(|(at, _)| at);
-        self.probes(now, event);
-        if cover {
-            self.crop_guard = None;
-            self.settle = Default::default();
-            self.candidate = None;
-            return decision(old, "reserve-canvas", false);
+        // 固定大画布内的真实小区域，与「从紧框刚切到预留画布」分开；后者仍走交接验证。
+        // 顶锚允许页面形态造成的小幅偏心，但不把侧停靠/完全无关的区域当成开合。
+        let interior = g
+            .frame
+            .zip(g.region)
+            .is_some_and(|(f, r)| r.w <= f.w - px(24., env.dpi) && r.h <= f.h - px(8., env.dpi));
+        let top_anchor = |r: Rect| (r.y - env.work.y).abs() <= px(32., env.dpi);
+        let aligned = top_anchor(old)
+            && top_anchor(next)
+            && (old.x + old.w / 2).abs_diff(next.x + next.w / 2)
+                <= (old.w.min(next.w) / 8).max(px(4., env.dpi)) as u32;
+        let crop_transition = reserve
+            && self
+                .stable_frame
+                .is_some_and(|f| !Geometry::reserved_frame(f, env.dpi));
+        if a != b && has_region && interior && aligned && !crop_transition && b.clear(next, env) {
+            let blocked = a.rects().into_iter().flatten().any(|r| r.intersects(next));
+            if blocked || next.w < old.w || a.sides_changed(b) {
+                self.interrupt();
+                self.stable_frame = g.frame;
+                self.training = Some((np, now));
+                return decision(
+                    next,
+                    if blocked {
+                        "trusted-out"
+                    } else if next.w < old.w {
+                        "trusted-in"
+                    } else {
+                        "trusted-layout"
+                    },
+                    false,
+                );
+            }
         }
-        let has_region = g.region.is_some_and(|r| {
-            usable_size(r, env.dpi)
-                && next.x >= r.x
-                && next.y >= r.y
-                && next.right() <= r.right()
-                && next.bottom() <= r.bottom()
-        });
-        let a = env.project(old);
-        let b = env.project(next);
         if a == b {
             self.early = None;
             self.crop_guard = None;
@@ -754,7 +851,7 @@ impl SideFollow {
                 _ => now,
             };
             self.training = has_region.then_some((np, since));
-            if let Some(i) = np.phase()
+            if let Some(i) = np.phase(zoom)
                 && has_region
                 && env.fits_top(next)
                 && now.saturating_sub(since) >= ShapeSettle::<Positions>::QUIET_MS
@@ -783,7 +880,7 @@ impl SideFollow {
             self.probe = None;
             return decision(old, "verified-handoff", true);
         }
-        if let (Some(from), Some(to)) = (op.phase(), np.phase())
+        if let (Some(from), Some(to)) = (op.phase(zoom), np.phase(zoom))
             && from != to
             && centered
             && has_region
@@ -828,12 +925,12 @@ impl SideFollow {
             !Geometry::reserved_frame(f, env.dpi)
                 && (reserve
                     || Some(f) == g.frame
-                        && op.phase() == Some(1)
-                        && np.phase() == Some(0)
+                        && op.phase(zoom) == Some(1)
+                        && np.phase(zoom) == Some(0)
                         && next.w < old.w - px(16., env.dpi))
         });
         if handoff && has_region {
-            if centered && op.phase() != np.phase() {
+            if centered && op.phase(zoom) != np.phase(zoom) {
                 self.early = Some(next);
             }
             let until = match self.crop_guard {
@@ -851,7 +948,7 @@ impl SideFollow {
                 return decision(old, "quiet-placement", false);
             }
         }
-        if let Some(i) = np.phase()
+        if let Some(i) = np.phase(zoom)
             && has_region
             && env.fits_top(next)
         {
@@ -859,7 +956,7 @@ impl SideFollow {
                 end: np,
                 early: self.early.and_then(|r| {
                     let p = Profile::of(r, env);
-                    (p.phase() == Some(i)).then_some((
+                    (p.phase(zoom) == Some(i)).then_some((
                         p,
                         ((next.x - r.x) * 2 + next.w - r.w) as f64 * 48. / env.dpi as f64,
                     ))
@@ -1023,3 +1120,209 @@ mod projection_tests {
     }
 }
 // 编号：8：新增；主要修改内容：回放晚到区域、双向缓存命中、换目标及高展开避让；修改目的：在非 Windows 上验证单次提交与有限唤醒。
+
+#[cfg(test)]
+mod fixed_canvas_replay {
+    use super::*;
+    const ENV: SideLayout = SideLayout {
+        work: Rect {
+            x: 0,
+            y: 0,
+            w: 3120,
+            h: 2080,
+        },
+        dpi: 192,
+        count: 5,
+        apps: 9,
+        music: true,
+        offset: (0, 0),
+    };
+    const FRAME: Rect = Rect {
+        x: 728,
+        y: 0,
+        w: 2496,
+        h: 1045,
+    };
+    fn body(w: i32, h: i32) -> Rect {
+        Rect {
+            x: 1560 - w / 2,
+            y: 0,
+            w,
+            h,
+        }
+    }
+    fn read(s: &mut SideFollow, t: u64, old: Option<Rect>, r: Rect) -> Decision {
+        let decision = s.observe(
+            t,
+            old,
+            Geometry {
+                body: r,
+                region: Some(r),
+                frame: Some(FRAME),
+            },
+            ENV,
+            false,
+            true,
+        );
+        s.placed(Some(ENV.project(decision.body)));
+        decision
+    }
+    #[test]
+    fn first_large_region_yields_without_training_then_ignores_one_pixel_return() {
+        let mut s = SideFollow::default();
+        let small = body(716, 80);
+        let big = body(1326, 502);
+        let tail_end = body(718, 80);
+        read(&mut s, 0, None, small);
+        let open = read(&mut s, 10, Some(small), big);
+        assert!(open.trusted && !open.cache);
+        assert_eq!(open.body, big);
+        assert_eq!(s.deadline(), None);
+        let p = ENV.project(open.body);
+        assert!(p.clear(big, ENV));
+        assert_eq!(p.tail.unwrap().rect.x, 2229);
+        assert_eq!(p.music.unwrap().x, 347);
+        let close = read(&mut s, 249, Some(big), tail_end);
+        assert_eq!(close.body, tail_end);
+        assert!(close.trusted);
+        for t in [709, 927, 3000] {
+            assert_eq!(read(&mut s, t, Some(close.body), small).body, tail_end);
+            assert_eq!(s.deadline(), None);
+        }
+        assert_eq!(Geometry::canvas_scale(FRAME, 192), Some(2.6));
+    }
+    #[test]
+    fn medium_regions_do_not_require_opposite_cache_phases() {
+        let mut s = SideFollow::default();
+        let mut old = body(716, 80);
+        read(&mut s, 0, None, old);
+        for (t, r) in [
+            (1, body(996, 160)),
+            (295, body(898, 116)),
+            (500, body(800, 119)),
+        ] {
+            let d = read(&mut s, t, Some(old), r);
+            assert_eq!(d.body, r);
+            assert!(d.trusted);
+            assert_eq!(s.deadline(), None);
+            old = d.body;
+        }
+    }
+    #[test]
+    fn ambiguous_samples_only_recheck_twice_then_hold_and_never_hide() {
+        let old = body(1326, 502);
+        for region in [Some(FRAME), None, Some(Rect::default())] {
+            let mut s = SideFollow::default();
+            let mut visibility = FollowVisibility::default();
+            read(&mut s, 0, None, old);
+            for (t, due) in [
+                (100, Some(120)),
+                (120, Some(145)),
+                (145, Some(310)),
+                (310, None),
+                (900, None),
+            ] {
+                let g = Geometry {
+                    frame: Some(FRAME),
+                    region,
+                    body: if region == Some(FRAME) {
+                        FRAME
+                    } else {
+                        body(718, 80)
+                    },
+                };
+                let d = s.observe(t, Some(old), g, ENV, false, t == 100);
+                assert_eq!(d.body, old);
+                assert_eq!(s.deadline(), due);
+                assert_eq!(visibility.resolve(t, false, Some(d.body)), Some(old));
+            }
+        }
+    }
+    #[test]
+    fn deadband_is_based_on_committed_positions_and_never_accumulates_drift() {
+        let mut s = SideFollow::default();
+        let old = body(716, 80);
+        read(&mut s, 0, None, old);
+        // HWND 和区域一起移动；每次 1px，以已提交位置为基准，第三个像素必须跟上。
+        for step in 1..=3 {
+            let next = Rect {
+                x: old.x + step,
+                ..old
+            };
+            let frame = Rect {
+                x: FRAME.x + step,
+                ..FRAME
+            };
+            let d = s.observe(
+                step as u64,
+                Some(old),
+                Geometry {
+                    body: next,
+                    frame: Some(frame),
+                    region: Some(next),
+                },
+                ENV,
+                true,
+                true,
+            );
+            assert_eq!(d.body, if step <= 2 { old } else { next });
+            s.placed(Some(ENV.project(d.body)));
+        }
+    }
+    #[test]
+    fn a_shrinking_outer_frame_alone_cannot_pull_controls_in() {
+        let mut s = SideFollow::default();
+        let big = body(1326, 502);
+        let small = body(716, 80);
+        read(&mut s, 0, None, big);
+        for (t, event) in [(10, true), (30, false), (55, false), (220, false)] {
+            let d = s.observe(
+                t,
+                Some(big),
+                Geometry {
+                    body: small,
+                    frame: Some(small),
+                    region: None,
+                },
+                ENV,
+                false,
+                event,
+            );
+            assert_eq!(d.body, big);
+            assert!(!d.trusted);
+        }
+        assert_eq!(s.deadline(), None);
+        assert_eq!(read(&mut s, 240, Some(big), small).body, small);
+    }
+    #[test]
+    fn height_only_collision_requires_new_safe_row_not_deadband() {
+        let env = SideLayout {
+            work: Rect {
+                w: 1500,
+                ..ENV.work
+            },
+            ..ENV
+        };
+        let mut s = SideFollow::default();
+        let old = Rect {
+            x: 110,
+            y: 0,
+            w: 1260,
+            h: 80,
+        };
+        let big = Rect { h: 600, ..old };
+        let f = Rect { x: -450, ..FRAME };
+        let g = |r| Geometry {
+            frame: Some(f),
+            region: Some(r),
+            body: r,
+        };
+        s.observe(0, None, g(old), env, false, true);
+        assert!(!env.project(old).clear(big, env));
+        let d = s.observe(10, Some(old), g(big), env, false, true);
+        assert_eq!(d.body, big);
+        assert!(env.project(d.body).clear(big, env));
+        assert_eq!(s.deadline(), None);
+    }
+}
+// 编号：9：修改；主要修改内容：识别独立缩放画布，按可信内区碰撞外让、证据内收并回放实机序列；修改目的：不等终点资格，仍过滤预留画布和取整尾差。

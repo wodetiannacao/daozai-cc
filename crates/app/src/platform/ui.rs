@@ -507,6 +507,8 @@ struct Controller {
     shape: daozai_cc_core::island::SideFollow,
     shell_recheck: Option<Instant>,
     event_stamp: Option<u32>,
+    event_merged: u32,
+    batch_geometry: bool,
     flight: super::follow_log::Flight,
     region_bounds: daozai_cc_core::island::RegionBounds,
     follow_clock: Instant,
@@ -833,6 +835,8 @@ impl Controller {
             shape: Default::default(),
             shell_recheck: None,
             event_stamp: None,
+            event_merged: 0,
+            batch_geometry: false,
             flight: Default::default(),
             region_bounds: Default::default(),
             follow_clock: Instant::now(),
@@ -1017,6 +1021,9 @@ impl Controller {
     fn follow_impl(&mut self, event: Option<(u32, isize)>) -> Result<()> {
         let position_only = event.is_some();
         if self.locked {
+            self.event_stamp = None;
+            self.event_merged = 0;
+            self.batch_geometry = false;
             self.follow_visibility = Default::default();
             self.shape = Default::default();
             self.flight = Default::default();
@@ -1077,6 +1084,7 @@ impl Controller {
         }
         let was_hiding = self.follow_visibility.hide_at_ms().is_some();
         let was_settling = self.shape.settling();
+        let had_deadline = self.shape.deadline().is_some();
         let previous_body = self.island_rect;
         let old_sides = (
             self.tail.shown.then_some(self.tail.rect),
@@ -1114,16 +1122,18 @@ impl Controller {
             .is_some_and(|((of, nf), (ob, nb))| {
                 daozai_cc_core::island::translated_together(of, nf, ob, nb)
             });
-        let geometry_event = event.is_some_and(|(k, _)| {
-            matches!(
-                k,
-                EVENT_OBJECT_LOCATIONCHANGE
-                    | EVENT_OBJECT_SHOW
-                    | EVENT_OBJECT_UNCLOAKED
-                    | EVENT_OBJECT_STATECHANGE
-                    | EVENT_OBJECT_REORDER
-            )
-        });
+        let merged = std::mem::take(&mut self.event_merged);
+        let geometry_event = std::mem::take(&mut self.batch_geometry)
+            || event.is_some_and(|(k, _)| {
+                matches!(
+                    k,
+                    EVENT_OBJECT_LOCATIONCHANGE
+                        | EVENT_OBJECT_SHOW
+                        | EVENT_OBJECT_UNCLOAKED
+                        | EVENT_OBJECT_STATECHANGE
+                        | EVENT_OBJECT_REORDER
+                )
+            });
         let now_tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
         let event_ms = self
             .event_stamp
@@ -1145,7 +1155,8 @@ impl Controller {
             let geometry = daozai_cc_core::island::Geometry {
                 body,
                 frame: a.actual,
-                region: a.region,
+                // 透明输入窗与显示层交接时，它的裁区不能证明屏幕上的岛已经变窄。
+                region: a.region.filter(|_| !a.region_clipped && a.alpha != Some(0)),
             };
             if previous_body.is_none() && geometry.whole_canvas(a.dpi) {
                 self.shape.missing(now_ms, geometry_event);
@@ -1187,24 +1198,46 @@ impl Controller {
             .map(|ms| self.follow_clock + Duration::from_millis(ms));
         let candidate = decision.map_or("no-body", |d| d.source);
         let cache = decision.is_some_and(|d| d.cache);
-        if geometry_event || self.shape.deadline().is_some() || previous_body != self.island_rect {
-            let env = self.side_layout(self.work, self.dpi);
-            self.flight.sample(
-                now_tick,
-                event_ms,
-                found
-                    .anchor
-                    .as_ref()
-                    .and_then(|a| a.region)
-                    .filter(|_| sample != previous_body && candidate != "reserve-canvas"),
-                sample
+        let raw_region = found
+            .anchor
+            .as_ref()
+            .and_then(|a| a.region)
+            .filter(|r| r.w > 0 && r.h > 0);
+        let trusted = decision.is_some_and(|d| d.trusted);
+        let candidate_rects = sample
+            .zip(found.anchor.as_ref())
+            .map_or([None, None], |(r, a)| {
+                self.side_layout(a.work, a.dpi).project(r).rects()
+            });
+        let seq = self.flight.seq;
+        if geometry_event
+            || self.shape.deadline().is_some()
+            || had_deadline
+            || previous_body != self.island_rect
+            || event.is_some() && sample != previous_body
+        {
+            self.flight.sample(daozai_cc_core::follow_trace::Sample {
+                now: now_tick,
+                opening_probe: geometry_event
+                    && !had_deadline
+                    && self.shape.deadline().is_some()
+                    && sample == previous_body,
+                pending: self.shape.deadline().is_some(),
+                event: event_ms,
+                source: event,
+                region: raw_region,
+                trusted: sample.filter(|_| trusted && sample != previous_body),
+                direction: sample
                     .zip(previous_body)
-                    .filter(|_| candidate != "reserve-canvas")
+                    .filter(|_| {
+                        !matches!(candidate, "reserve-canvas" | "unproven-region" | "no-body")
+                            && !hidden
+                    })
                     .map_or(0, |(n, o)| {
-                        daozai_cc_core::island::SideFollow::direction(o, n, env)
+                        daozai_cc_core::island::SideFollow::direction(o, n)
                     }),
-                matches!(candidate, "verify-cache" | "verified-region"),
-            );
+                merged,
+            });
         }
         self.island = found.selected;
         self.island_anchor = found.anchor;
@@ -1324,11 +1357,20 @@ impl Controller {
             self.configure_media();
         }
         let moved = old_sides != new_sides && !hidden && previous_body.is_some();
+        self.shape.placed(positions);
+        let old = [old_sides.0, old_sides.1];
+        let new = [new_sides.0, new_sides.1];
         if moved {
-            self.flight
-                .placed(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() });
+            let effective = sample.is_some_and(|r| {
+                daozai_cc_core::follow_trace::effective_move(old, new, candidate_rects, r)
+            });
+            self.flight.placed(
+                unsafe { windows::Win32::System::SystemInformation::GetTickCount64() },
+                effective,
+            );
         }
-        let transition = moved && matches!(candidate, "stable-placement" | "verified-region")
+        let transition = moved && candidate != "translation/screen"
+            || seq != self.flight.seq
             || was_hiding != self.follow_visibility.hide_at_ms().is_some()
             || was_settling != self.shape.settling()
             || old_sides.0.is_some() != new_sides.0.is_some()
@@ -1358,7 +1400,12 @@ impl Controller {
                 let (t0,m0)=old_sides; let (t1,m1)=new_sides;
                 let tail=side_change(t0,t1); let music=side_change(m0,m1);
                 let f=&self.flight;
-                format!("event_ms={:?} first_region={:?} recognizable_ms={:?} candidate={candidate} cache_hit={cache} commit_ms={:?} commits={} source={source} own=false {anchor} decision={state} placed_body={committed:?} z_repair={} tail={tail} {t0:?}->{t1:?} music={music} {m0:?}->{m1:?}",f.event,f.first_region,f.recognizable,f.commit,f.commits,z_repair)
+                let scale=self.island_anchor.as_ref().and_then(|a|a.actual.and_then(|r| daozai_cc_core::island::Geometry::canvas_scale(r,a.dpi)));
+                let basis=if scale.is_some() {"canvas-height402+aspect+zoom-step"} else {"windows-dpi-only"};
+                let overlap=|s| sample.map(|r|daozai_cc_core::follow_trace::collision(s,r));
+                let miss=decision.map_or("no-body",|d|d.cache_reason);
+                let direction=match f.direction {1=>"out",-1=>"in",_=>"undetermined"};
+                format!("seq={} direction={direction} event_ms={:?} first_source={:?} ui_sample_ms={now_tick} first_region={:?} first_trusted={:?} last_trusted={:?} candidate={candidate} cache_hit={cache} cache_reason={miss} scale={scale:?} scale_basis={basis} first_effective_ms={:?} first_effective_elapsed_ms={:?} final_commit_ms={:?} commits={} events_merged={} batch_merged={merged} source={source} own=false {anchor} decision={state} placed_body={committed:?} z_repair={z_repair} candidate_sides={candidate_rects:?} collision_old_new_px2={:?}/{:?} tail={tail} {t0:?}->{t1:?} music={music} {m0:?}->{m1:?}",f.seq,f.event,f.source,f.first_region,f.first_trusted,f.last_trusted,f.effective,f.effective_elapsed(),f.commit,f.commits,f.merged,overlap(old),overlap(new))
             });
         }
         if self.panel_open && self.panel_from_dot {
@@ -2316,7 +2363,7 @@ impl Controller {
                     return true;
                 }
                 desktop::FULLSCREEN_EDGE => {
-                    if !self.locked && self.island.is_some() {
+                    if desktop::fullscreen_changed() && !self.locked && self.island.is_some() {
                         if let Err(e) = self.follow_impl(Some((desktop::FULLSCREEN_EDGE, 0))) {
                             self.feedback(&e.to_string());
                         }
@@ -2331,15 +2378,44 @@ impl Controller {
                         self.discover_island = true;
                     }
                     let known = self.island;
-                    let island_event = events.iter().copied().find(|(_, raw, _)| {
-                        Some(*raw) == known || desktop::is_island_event(hwnd(*raw))
-                    });
-                    if let Some((kind, raw, ms)) = island_event {
-                        self.event_stamp = Some(ms);
-                        if let Err(e) = self.follow_impl(Some((kind, raw))) {
-                            self.feedback(&e.to_string());
+                    let now32 =
+                        unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+                            as u32;
+                    let mut island_event = None::<desktop::TimedEvent>;
+                    let mut island_count = 0u32;
+                    let mut geometry = false;
+                    for &e in &events {
+                        if Some(e.raw) != known && !desktop::is_island_event(hwnd(e.raw)) {
+                            continue;
+                        }
+                        if island_event.is_none_or(|old| {
+                            now32.wrapping_sub(e.first) > now32.wrapping_sub(old.first)
+                        }) {
+                            island_event = Some(e);
+                        }
+                        island_count = island_count.saturating_add(e.count);
+                        geometry |= matches!(
+                            e.kind,
+                            EVENT_OBJECT_LOCATIONCHANGE
+                                | EVENT_OBJECT_SHOW
+                                | EVENT_OBJECT_UNCLOAKED
+                                | EVENT_OBJECT_STATECHANGE
+                                | EVENT_OBJECT_REORDER
+                        );
+                    }
+                    if let Some(e) = island_event {
+                        self.event_stamp = Some(e.first);
+                        self.event_merged = island_count.saturating_sub(1);
+                        self.batch_geometry = geometry;
+                        if let Err(err) = self.follow_impl(Some((e.kind, e.raw))) {
+                            self.feedback(&err.to_string());
                         }
                     }
+                    let events: Vec<_> = events
+                        .into_iter()
+                        .filter(|e| e.relevant())
+                        .map(|e| (e.kind, e.raw, e.first))
+                        .collect();
                     // 单纯的岛几何变化已经处理完，不检查 Shell、标题、通知或 MRU。
                     if island_event.is_some()
                         && !overflowed
@@ -3980,3 +4056,5 @@ fn monitor_dpi(monitor: HMONITOR) -> u32 {
 // 编号：8：修改；主要修改内容：独立几何/隐藏截止，双侧避让和相对层级修复，右侧图标切换最小化；修改目的：高展开完整显示且收回不二跳；完成后简述：通知点击仍仅走原激活链路。
 
 // 编号：9：修改；主要修改内容：双侧共用投影和开合诊断，删除音乐悬停窗与计时器；修改目的：加快重复开合并保留横条直接点击。
+
+// 编号：10：修改；主要修改内容：优先处理同批岛事件，记录候选、遮挡量和有效移动；修改目的：区分真正让位与微小尾差，不依赖连续帧采样。

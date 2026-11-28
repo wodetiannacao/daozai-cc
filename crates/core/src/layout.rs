@@ -533,3 +533,59 @@ impl SideLayout {
     }
 }
 // 编号：8：新增；主要修改内容：共用双侧摆位投影和空间校验；修改目的：用实际矩形、方向和折叠数识别无效外形变化。
+
+impl Rect {
+    pub fn contains(self, r: Rect) -> bool {
+        r.w > 0
+            && r.h > 0
+            && r.x >= self.x
+            && r.y >= self.y
+            && r.right() <= self.right()
+            && r.bottom() <= self.bottom()
+    }
+    pub fn overlap_px2(self, other: Rect) -> i64 {
+        i64::from((self.right().min(other.right()) - self.x.max(other.x)).max(0))
+            * i64::from((self.bottom().min(other.bottom()) - self.y.max(other.y)).max(0))
+    }
+}
+impl Positions {
+    pub fn sides_changed(self, other: Self) -> bool {
+        self.sides != other.sides
+            || self.tail.map(|t| (t.visible, t.overflow))
+                != other.tail.map(|t| (t.visible, t.overflow))
+    }
+    pub fn rects(self) -> [Option<Rect>; 2] {
+        [self.tail.map(|t| t.rect), self.music]
+    }
+    pub fn clear(self, body: Rect, env: SideLayout) -> bool {
+        let [tail, music] = self.rects();
+        tail.is_some()
+            && music.is_some() == env.music
+            && self
+                .rects()
+                .into_iter()
+                .flatten()
+                .all(|r| env.work.contains(r) && !r.intersects(body))
+            && !tail.zip(music).is_some_and(|(a, b)| a.intersects(b))
+    }
+    // 比较已摆位输出，而不是上一帧。只容忍平移尾差，不吞掉尺寸、折叠或避让变化。
+    pub fn within_deadband(self, next: Self, body: Rect, env: SideLayout) -> bool {
+        self.dpi == next.dpi
+            && self.sides == next.sides
+            && self.clear(body, env)
+            && self.tail.map(|t| (t.visible, t.overflow))
+                == next.tail.map(|t| (t.visible, t.overflow))
+            && self
+                .rects()
+                .into_iter()
+                .zip(next.rects())
+                .all(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => {
+                        (a.w, a.h) == (b.w, b.h) && a.x.abs_diff(b.x) <= 2 && a.y.abs_diff(b.y) <= 2
+                    }
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
+}
+// 编号：9：修改；主要修改内容：投影检查双侧净空、工作区和物理像素尾差；修改目的：保持控件完整且避免 1px 往返。
