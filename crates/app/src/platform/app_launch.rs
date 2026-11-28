@@ -193,7 +193,7 @@ pub fn activate_aumid(id: &str) -> Result<()> {
     }
     unsafe {
         let manager: IApplicationActivationManager =
-            CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_INPROC_SERVER)?;
+            CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
         manager.ActivateApplication(PCWSTR(wide(id).as_ptr()), PCWSTR::null(), AO_NONE)?;
         Ok(())
     }
@@ -240,3 +240,239 @@ pub fn launch(pin: &PinnedApp) -> Result<()> {
 // 主要修改内容：应用固定的文件选择/快捷方式身份解析、显式 EXE/快捷方式/AUMID 启动。
 // 修改目的：离线固定项可启动，通知激活只使用已验证来源，不执行 toast launch 文本。
 // 完成后简述：路径运行时展开，失败保留配置并提示，不操作任务栏。
+
+/// 日志只在用户点击时写，单文件256KiB、上一份256KiB；不接收通知正文/歌词。
+struct NoticeLog(Option<std::path::PathBuf>);
+impl NoticeLog {
+    fn new() -> Self {
+        Self(
+            known_folder(&FOLDERID_LocalAppData)
+                .ok()
+                .map(|p| p.join("DaozaiCC").join("logs").join("notice-activate.log")),
+        )
+    }
+    fn write(&self, text: &str) {
+        use std::{fs, io::Write};
+        let Some(path) = &self.0 else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let clean: String = text
+            .chars()
+            .take(4096)
+            .flat_map(char::escape_debug)
+            .collect();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let line = format!("{now} {clean}\n");
+        if fs::metadata(path).is_ok_and(|m| m.len() + line.len() as u64 > 256 * 1024) {
+            let previous = path.with_file_name("notice-activate.previous.log");
+            if previous.exists() && fs::remove_file(&previous).is_err() {
+                return;
+            }
+            if fs::rename(path, previous).is_err() {
+                return;
+            }
+        }
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+}
+fn explorer_identity(id: &str) -> Result<()> {
+    if !matches!(activation::identity(id), Some(Identity::Aumid(_))) {
+        return Err(error("无效AppsFolder身份"));
+    }
+    let object = format!("shell:AppsFolder\\{id}");
+    unsafe {
+        let _: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide(&object).as_ptr()), None)?;
+        // 固定系统目录，不从PATH/当前目录寻找exe；参数只有已验证的单个Shell对象。
+        let explorer = known_folder(&FOLDERID_Windows)?.join("explorer.exe");
+        let file = wide(&explorer.to_string_lossy());
+        let args = wide(&format!("\"{object}\""));
+        ShellExecuteExW(&mut SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_FLAG_NO_UI,
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(args.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        })
+    }
+}
+struct Registered {
+    id: String,
+    exe: String,
+}
+/// 点击时有限枚举AppsFolder，桥接Handler/显示名/已安装启动对象；无常驻安装扫描。
+fn registered(source: &str, name: &str) -> Result<Option<Registered>> {
+    unsafe fn owned(value: Result<PWSTR>) -> String {
+        let Ok(value) = value else {
+            return String::new();
+        };
+        let text = unsafe { value.to_string() }.unwrap_or_default();
+        unsafe {
+            CoTaskMemFree(Some(value.0 as _));
+        }
+        text
+    }
+    unsafe fn property(item: &IShellItem2, name: PCWSTR) -> String {
+        let mut key = PROPERTYKEY::default();
+        if unsafe { PSGetPropertyKeyFromName(name, &mut key) }.is_err() {
+            return String::new();
+        }
+        unsafe { owned(item.GetString(&key)) }
+    }
+    unsafe {
+        let root: IShellItem = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None)?;
+        let items: IEnumShellItems = root.BindToHandler(None, &BHID_EnumItems)?;
+        let start = std::time::Instant::now();
+        let mut names = Vec::new();
+        let mut complete = false;
+        for _ in 0..512 {
+            if start.elapsed() > std::time::Duration::from_millis(300) {
+                break;
+            }
+            let mut next = [None];
+            let mut fetched = 0;
+            items.Next(&mut next, Some(&mut fetched))?;
+            let Some(item) = next[0].take().filter(|_| fetched > 0) else {
+                complete = true;
+                break;
+            };
+            let item2: IShellItem2 = item.cast()?;
+            let id = property(&item2, w!("System.AppUserModel.ID"));
+            if !matches!(activation::identity(&id), Some(Identity::Aumid(_))) {
+                continue;
+            }
+            let display = owned(item.GetDisplayName(SIGDN_NORMALDISPLAY));
+            let exe = property(&item2, w!("System.Link.TargetParsingPath"));
+            let entry = Registered {
+                id: id.clone(),
+                exe,
+            };
+            if id.eq_ignore_ascii_case(source) {
+                return Ok(Some(entry));
+            }
+            if activation::distinctive(name)
+                && activation::name_key(&display) == activation::name_key(name)
+                && names.len() < 2
+            {
+                names.push(entry);
+            }
+        }
+        // 不完整枚举不能证明名称唯一，精确ID仍可使用。
+        if !complete {
+            return Ok(None);
+        }
+        Ok(if names.len() == 1 { names.pop() } else { None })
+    }
+}
+pub fn activate_notice(
+    source: &str,
+    name: &str,
+    pins: &[PinnedApp],
+    island: Option<isize>,
+) -> bool {
+    use daozai_cc_core::activation::Step;
+    let log = NoticeLog::new();
+    log.write(&format!(
+        "click app_id={source:?} display={name:?} identity={:?}",
+        activation::identity(source)
+    ));
+    if activation::identity(source).is_none() {
+        log.write("reject: unsafe or empty Handler identity");
+        return false;
+    }
+    let apps = super::desktop::enumerate_apps(island);
+    let mut steps = activation::plan(source, name, &apps, pins);
+    let attempt = |step: &Step| -> bool {
+        if let Step::Window(window) = step {
+            return super::desktop::activate_detailed(window, |line| log.write(line));
+        }
+        let (kind, result) = match step {
+            Step::Aumid(id) => ("ActivateApplication", activate_aumid(id)),
+            Step::Shell(id) => ("AppsFolder", shell_identity(id)),
+            Step::Explorer(id) => ("Explorer AppsFolder", explorer_identity(id)),
+            Step::Pinned(pin) => ("verified pinned target", launch(pin)),
+            Step::Executable(path) => (
+                "verified executable",
+                launch(&PinnedApp {
+                    id: "notice-source".into(),
+                    name: String::new(),
+                    aumid: String::new(),
+                    exe: path.clone(),
+                    launch_kind: LaunchKind::Exe,
+                    launch_target: path.clone(),
+                    arguments: String::new(),
+                }),
+            ),
+            Step::Window(_) => unreachable!(),
+        };
+        // 不写快捷方式参数或任意命令行；EXE仅记文件名，注册ID明确对应每个步骤。
+        let target = match step {
+            Step::Aumid(id) | Step::Shell(id) | Step::Explorer(id) => id.as_str(),
+            Step::Executable(path) => path.rsplit(['\\', '/']).next().unwrap_or(""),
+            Step::Pinned(pin) => pin.launch_target.rsplit(['\\', '/']).next().unwrap_or(""),
+            Step::Window(_) => "",
+        };
+        log.write(&format!(
+            "attempt {kind} target={target:?} result={result:?}"
+        ));
+        result.is_ok()
+    };
+    let split = steps
+        .iter()
+        .take_while(|s| matches!(s, Step::Window(_)))
+        .count();
+    if activation::execute(&steps[..split], &attempt) {
+        log.write("success: running window");
+        return true;
+    }
+    match if matches!(activation::identity(source), Some(Identity::Aumid(_))) {
+        registered(source, name)
+    } else {
+        Ok(None)
+    } {
+        Ok(Some(entry)) => {
+            log.write(&format!(
+                "registered identity={:?} exe_name={:?}",
+                entry.id,
+                entry.exe.rsplit('\\').next().unwrap_or("")
+            ));
+            let mut resolved = activation::plan(&entry.id, "", &apps, pins);
+            // Link.TargetParsingPath来自系统注册项，只有绝对EXE才允许最后启动。
+            if let Some(Identity::Exe(exe)) = activation::identity(&entry.exe) {
+                for app in &apps {
+                    if activation::matches(&exe, app) {
+                        for w in app.windows.iter().take(8) {
+                            resolved.insert(0, Step::Window(w.clone()));
+                        }
+                    }
+                }
+                resolved.push(Step::Executable(exe));
+            }
+            steps.splice(split..split, resolved);
+        }
+        Ok(None) => log.write("registered identity not resolved or ambiguous/bounded scan"),
+        Err(e) => log.write(&format!("registered lookup error={e:?}")),
+    }
+    let ok = activation::execute(&steps[split..], attempt);
+    log.write(if ok {
+        "success: fallback accepted"
+    } else {
+        "failure: all safe fallbacks exhausted"
+    });
+    ok
+}
+// 编号：2：修改
+// 主要修改内容：本地服务激活管理器、AppsFolder/Explorer/注册对象解析、运行窗口优先与有界点击日志。
+// 修改目的：覆盖Electron Handler与实际窗口AUMID不一致，失败继续全部安全兜底。
+// 完成后简述：仅点击时枚举；日志256KiB×2且不接收正文/歌词；不执行通知payload。

@@ -121,10 +121,10 @@ impl Hooks {
     pub fn watch_island(&mut self, window: Option<isize>, pid: u32) -> bool {
         ISLAND.store(window.unwrap_or(0), Ordering::Release);
         if self.pid == pid
-            && (self.location.is_some()
+            && ((self.location.is_some() && self.state.is_some())
                 || self.last_hook_attempt.elapsed() < std::time::Duration::from_secs(30))
         {
-            return pid == 0 || self.location.is_some();
+            return pid == 0 || self.location.is_some() && self.state.is_some();
         }
         self.last_hook_attempt = std::time::Instant::now();
         if let Some(hook) = self.location.take() {
@@ -168,7 +168,7 @@ impl Hooks {
                 self.state = Some(state);
             }
         }
-        pid == 0 || self.location.is_some()
+        pid == 0 || self.location.is_some() && self.state.is_some()
     }
 }
 impl Drop for Hooks {
@@ -209,7 +209,9 @@ unsafe extern "system" fn event(
 ) {
     if window.is_invalid()
         || event >= EVENT_OBJECT_CREATE
-            && (object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32)
+            && ((object != OBJID_WINDOW.0
+                && !(object == OBJID_CLIENT.0 && is_island_event(window)))
+                || child != CHILDID_SELF as i32)
     {
         return;
     }
@@ -357,12 +359,13 @@ pub struct IslandAnchor {
     pub dpi: u32,
     pub monitor: isize,
     pub visible: bool,
+    pub hard_hidden: bool,
     pub body: Option<Rect>,
 }
 impl IslandAnchor {
     pub fn diagnostic(&self) -> String {
         format!(
-            "island hwnd={:x} pid={} actual={:?} dwm={:?} region={:?} body={:?} dpi={} monitor={:x} visible={}",
+            "island hwnd={:x} pid={} actual={:?} dwm={:?} region={:?} body={:?} dpi={} monitor={:x} visible={} hard_hidden={}",
             self.hwnd,
             self.pid,
             self.actual,
@@ -371,7 +374,8 @@ impl IslandAnchor {
             self.body,
             self.dpi,
             self.monitor,
-            self.visible
+            self.visible,
+            self.hard_hidden
         )
     }
 }
@@ -417,6 +421,14 @@ pub fn island_anchor(window: HWND, config: &Island) -> IslandAnchor {
             }
         });
         let work = work_area(Some(window));
+        // 确认的整体隐藏立即处理；alpha/空区域/退场微尺寸留给短时可见性保护。
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+        let hard_hidden = !IsWindow(Some(window)).as_bool()
+            || !IsWindowVisible(window).as_bool()
+            || IsIconic(window).as_bool()
+            || cloaked != 0
+            || actual.is_some_and(|r| r.w > 0 && r.h > 0 && !r.intersects(work.0));
         let visible = visible(window)
             && kind != NULLREGION
             && actual.is_some_and(|r| daozai_cc_core::island::visible_rect(r, work.0, dpi));
@@ -443,6 +455,7 @@ pub fn island_anchor(window: HWND, config: &Island) -> IslandAnchor {
             dpi,
             monitor: work.1.0 as isize,
             visible,
+            hard_hidden,
             body,
         }
     }
@@ -600,7 +613,10 @@ pub fn enumerate_apps(island: Option<isize>) -> Vec<App> {
         {
             return TRUE;
         }
-        let aumid = app_id(app_pid).unwrap_or_default();
+        // Electron/未打包Win32往往仅在窗口属性存储设置AUMID，进程API可能返回空。
+        let aumid = window_app_id(window)
+            .or_else(|| app_id(app_pid))
+            .unwrap_or_default();
         if exe.is_empty() && aumid.is_empty() {
             return TRUE;
         }
@@ -666,23 +682,57 @@ fn app_id(pid: u32) -> Option<String> {
         ))
     }
 }
+fn window_app_id(window: HWND) -> Option<String> {
+    use windows::Win32::{
+        System::Com::{CoTaskMemFree, StructuredStorage::PropVariantToStringAlloc},
+        UI::Shell::PropertiesSystem::*,
+    };
+    unsafe {
+        let props: IPropertyStore = SHGetPropertyStoreForWindow(window).ok()?;
+        let mut key = PROPERTYKEY::default();
+        PSGetPropertyKeyFromName(w!("System.AppUserModel.ID"), &mut key).ok()?;
+        let text = PropVariantToStringAlloc(&props.GetValue(&key).ok()?).ok()?;
+        let value = text.to_string().ok();
+        CoTaskMemFree(Some(text.0 as _));
+        value.filter(|v| !v.is_empty())
+    }
+}
 pub fn activate(window: &AppWindow) -> bool {
+    activate_detailed(window, |_| {})
+}
+pub fn activate_detailed(window: &AppWindow, mut log: impl FnMut(&str)) -> bool {
     unsafe {
         let target = hwnd(window.handle);
         let mut pid = 0;
         let target_thread = GetWindowThreadProcessId(target, Some(&mut pid));
+        log(&format!(
+            "window hwnd={:x} expected_pid={} actual_pid={} class={:?} exe={:?}",
+            window.handle,
+            window.pid,
+            pid,
+            class(target),
+            process_path(pid)
+                .unwrap_or_default()
+                .rsplit('\\')
+                .next()
+                .unwrap_or("")
+        ));
         if !IsWindow(Some(target)).as_bool() || pid != window.pid {
+            log("window rejected: destroyed or PID changed");
             return false;
         }
         if IsIconic(target).as_bool() {
-            let _ = ShowWindowAsync(target, SW_RESTORE);
+            let restore = ShowWindowAsync(target, SW_RESTORE);
+            log(&format!(
+                "ShowWindowAsync restore={} win32={:?}",
+                restore.as_bool(),
+                GetLastError()
+            ));
         }
-        if SetForegroundWindow(target).as_bool() {
-            return true;
-        }
+        let allowed = AllowSetForegroundWindow(pid);
+        log(&format!("AllowSetForegroundWindow={allowed:?}"));
         let current = GetCurrentThreadId();
-        let foreground = GetForegroundWindow();
-        let foreground_thread = GetWindowThreadProcessId(foreground, None);
+        let foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
         struct Attached(u32, u32);
         impl Drop for Attached {
             fn drop(&mut self) {
@@ -691,15 +741,18 @@ pub fn activate(window: &AppWindow) -> bool {
                 }
             }
         }
-        let attach = |thread| {
-            if thread != 0
-                && thread != current
-                && AttachThreadInput(current, thread, true).as_bool()
-            {
-                Some(Attached(current, thread))
-            } else {
-                None
+        let mut attach = |thread| {
+            if thread != 0 && thread != current {
+                let ok = AttachThreadInput(current, thread, true).as_bool();
+                log(&format!(
+                    "AttachThreadInput current={current} target={thread} ok={ok} win32={:?}",
+                    GetLastError()
+                ));
+                if ok {
+                    return Some(Attached(current, thread));
+                }
             }
+            None
         };
         let _front = attach(foreground_thread);
         let _target = if target_thread != foreground_thread {
@@ -707,8 +760,14 @@ pub fn activate(window: &AppWindow) -> bool {
         } else {
             None
         };
-        let _ = SetForegroundWindow(target);
-        GetForegroundWindow() == target
+        let top = BringWindowToTop(target);
+        let ok = SetForegroundWindow(target).as_bool();
+        let last_error = GetLastError();
+        let actual = GetForegroundWindow() == target;
+        log(&format!(
+            "BringWindowToTop={top:?} SetForegroundWindow={ok} foreground_matches={actual} win32={last_error:?}"
+        ));
+        actual
     }
 }
 
@@ -730,3 +789,8 @@ pub fn activate(window: &AppWindow) -> bool {
 // 主要修改内容：1A 统一 HWND/区域锚点快照，DWM 只诊断；同 PID 窗口树位置事件直达。
 // 修改目的：消除动画期间矩形来源切换及子窗尺寸事件遗漏。
 // 完成后简述：可见边距 DIP 校准，不注入/修改岛仔，无位置动画。
+
+// 编号：4：修改
+// 主要修改内容：岛真实隐藏与暂态几何分离；前台激活增加恢复/授权/附加/置顶顺序和诊断回调。
+// 修改目的：避免展开过渡帧销毁画布，兼容通知点击的前台限制。
+// 完成后简述：线程附加RAII解绑，只激活经PID核对的应用窗口；不触及任务栏。

@@ -2,13 +2,13 @@
 
 为「岛仔」灵动岛配套的 Windows 11 独立控制中心小程序。不修改岛仔本身。
 
-当前版本 **0.1.4**，已确认范围、隐私与实机验收见 [0.1.4 实现说明](docs/V014-IMPLEMENTATION.md)。
+当前版本 **0.1.5**，通知激活、同步跟随与音乐条按钮修复见 [0.1.5 实现说明](docs/V015-FIXES.md)。
 
 ## 已实现的功能
 
 - 按窗口标题「岛仔」定位灵动岛，在岛右侧贴一个控制中心小点；岛整体隐藏时，小点和程序图标一起隐藏；岛展开时立即贴可见右缘、对齐顶部控制带，无位移动画
 - 小点右侧按固定项→未固定最近应用排列，共用默认 3 个直显位置（1～10）；最多固定16项，其余收成「+N」，未运行固定项保留图标并可启动
-- 岛左侧音乐胶囊采用 MacDock 212×48 DIP 和悬停控台布局，GSMTC 事件共享媒体；有有效曲目才占位，支持播放/暂停/切歌、当前/下一句歌词。**联网歌词默认开启**，会向网易云/LRCLIB发送曲名、歌手及访问IP；可在设置关闭，失败回歌手，不记录曲目日志。
+- 岛左侧音乐胶囊采用 MacDock 玻璃/封面/字体风格，扩为 272×48 DIP，横条内常显上一首、播放/暂停、下一首；保留悬停控台，GSMTC 事件共享媒体；有有效曲目才占位，支持播放/暂停/切歌、当前/下一句歌词。**联网歌词默认开启**，会向网易云/LRCLIB发送曲名、歌手及访问IP；可在设置关闭，失败回歌手，不记录曲目日志。
 - 控制中心面板：Wi-Fi/蓝牙/声音右侧箭头打开二级列表，支持保存网络连接/断开、蓝牙配对列表及系统设置、默认输出切换；媒体、亮度、音量、电池、网络、省电、截图。不含勿扰、夜间模式、飞行模式。也可通过右上角热区或 `Win+Alt+C` 唤出
 - 自定义系统通知：优先通过 `UserNotificationListener`，不可用时读取系统通知库的只读快照，显示独立卡片；右上（默认）、岛下居中、右下三种位置，支持来源应用点击激活、超长时长及0秒不自动消失，保持有界堆叠
 - TOML 设置、通知/无线电授权、候选窗口选择、原生 toast 兼容测试、标准 Inno Setup 安装包和 GitHub Actions
@@ -43,7 +43,7 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK
 # ./packaging/Build-Setup.ps1 -IsccPath '路径\ISCC.exe'
 ```
 
-安装与通知细节见 [安装与通知说明](docs/SETUP-NOTIFICATIONS.md)。版本 **0.1.4**，生成 `dist/DaozaiCC-Setup-0.1.4-x64.exe`、`dist/daozai-cc.exe`、便携 ZIP、`SHA256.txt` 和依赖许可证。Setup 使用 `PrivilegesRequired=lowest`，默认安装到 `%LOCALAPPDATA%\Programs\DaozaiCC`，创建开始菜单快捷方式；桌面快捷方式和开机自启均可选，默认不勾。自启仅写 HKCU Run 项，卸载清理安装文件、快捷方式、自启和自有 AUMID 项，保留用户配置。无需证书和包身份；普通 EXE 直接运行也可工作。
+安装与通知细节见 [安装与通知说明](docs/SETUP-NOTIFICATIONS.md)。版本 **0.1.5**，生成 `dist/DaozaiCC-Setup-0.1.5-x64.exe`、`dist/daozai-cc.exe`、便携 ZIP、`SHA256.txt` 和依赖许可证。Setup 使用 `PrivilegesRequired=lowest`，默认安装到 `%LOCALAPPDATA%\Programs\DaozaiCC`，创建开始菜单快捷方式；桌面快捷方式和开机自启均可选，默认不勾。自启仅写 HKCU Run 项，卸载清理安装文件、快捷方式、自启和自有 AUMID 项，保留用户配置。无需证书和包身份；普通 EXE 直接运行也可工作。
 
 工作流 [.github/workflows/build.yml](.github/workflows/build.yml) 使用 `windows-latest`，通过 Chocolatey 安装 Inno Setup、执行 Windows 测试及构建；主产物为 Setup.exe，artifact 名 `DaozaiCC-Windows-x64`，同时含 EXE、便携包、校验值和许可证。仅上传 artifact，不创建 Release、不修改计费或远程设置。本次 Linux 未生成安装器、未运行 Windows UI。
 
@@ -100,3 +100,7 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK
 <!-- 编号：5：修改；主要修改内容：同步 0.1.3、自动隐藏/诊断、低延迟、展开跟随和二级列表；修改目的：按本机反馈更新默认行为与使用方法；完成后简述：明确蓝牙设置降级和 Windows 待验收。 -->
 
 <!-- 编号：6：修改；主要修改内容：同步0.1.4、默认联网歌词与隐私、固定应用、亮度目标、通知点击和永久时长；修改目的：说明实际交付和实机边界；完成后简述：本地检查不是Windows运行验收。 -->
+
+0.1.5 通知点击先尝试唯一运行窗口，再走注册应用/AppsFolder/Explorer/已验证EXE兜底；失败卡片保留。点击诊断：`%LOCALAPPDATA%\DaozaiCC\logs\notice-activate.log`（有界轮转、不含通知正文）。展开/收回时左右窗口同批移动，短时16ms跟随在运动结束后停止，空闲不挂帧循环。真实Windows行为按专项文档验收。
+
+<!-- 编号：7：修改；主要修改内容：同步0.1.5、通知日志与272DIP直接控制胶囊；修改目的：交付本机反馈修复；完成后简述：保留原产品方案及实机限制。 -->

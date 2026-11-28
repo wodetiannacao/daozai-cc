@@ -288,15 +288,15 @@ mod tests {
 // 修改目的：展开不再导致布局无空间就消失。
 // 完成后简述：必要时折叠图标，可能贴在岛右缘内侧；不移动岛或任务栏。
 
-/// 左侧音乐胶囊，MacDock 默认尺寸 212×48 DIP；空间不足只缩短文字，不跨到屏幕其它边。
+/// 左侧音乐胶囊，MacDock 视觉适配，含三个常显按钮的 272×48 DIP；空间不足只缩短文字，不跨到屏幕其它边。
 pub fn music(island: Rect, work: Rect, dpi: u32, offset: (i32, i32)) -> Option<Rect> {
     if !island.intersects(work) {
         return None;
     }
     let gap = px(3., dpi);
     let right = island.x - gap + px(offset.0 as f32, dpi);
-    let w = px(212., dpi).min(right - work.x);
-    if w < px(40., dpi) {
+    let w = px(272., dpi).min(right - work.x);
+    if w < px(156., dpi) {
         return None;
     }
     let h = px(48., dpi);
@@ -331,10 +331,34 @@ mod follow_tests {
         assert_eq!(a.rect.x, r.right() + px(3., 144));
         let m = music(r, work, 144, (0, 0)).unwrap();
         assert_eq!(m.right(), r.x - px(3., 144));
-        assert_eq!(m.w, px(212., 144));
+        assert_eq!(m.w, px(272., 144));
     }
 }
 // 编号：4：修改
 // 主要修改内容：1A 顶部控制带对齐、左侧 212 DIP 音乐布局。
 // 修改目的：展开只随右缘立即让位，不跟大面板中心向下移动。
 // 完成后简述：不引入动画或高频定时器，边缘继续折叠。
+
+/// 胶囊右侧三个28×32 DIP命中区；空间优先给控制按钮，不与封面/文字激活区重叠。
+pub fn music_controls(width: f32) -> [(f32, f32, f32, f32); 3] {
+    std::array::from_fn(|i| (width - 92. + i as f32 * 29., 8., 28., 32.))
+}
+#[cfg(test)]
+mod music_control_tests {
+    use super::*;
+    #[test]
+    fn direct_controls_fit_and_do_not_overlap_at_all_supported_widths() {
+        for w in [156., 212., 272.] {
+            let controls = music_controls(w);
+            assert!(controls[0].0 >= 51.);
+            for (x, y, cw, ch) in controls {
+                assert!(x + cw <= w && y + ch <= 48. && cw >= 28.);
+            }
+            assert!(controls.windows(2).all(|p| p[0].0 + p[0].2 < p[1].0));
+        }
+    }
+}
+// 编号：5：修改
+// 主要修改内容：272×48音乐胶囊，右侧三个常显大命中区，最小156DIP保证控制优先。
+// 修改目的：无需悬停控台即可前后切歌/播放暂停，保持玻璃圆角与封面样式。
+// 完成后简述：空间不足压缩文字；放不下最小控制布局时不跳到别处。

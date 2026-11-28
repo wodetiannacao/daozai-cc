@@ -78,3 +78,11 @@ MacDock v3.2.0 /81bf134，MIT、Copyright (c) 2026 爱运动的Cc；完整许可
 未整段搬运C++，未读取或移植TaskbarController；DockWindow只取上述功能片段，不采用其中的任务栏操作调用。新增的系统HTTPS使用Windows自带WinHTTP/JSON，不分发系统DLL，不发送账号Cookie。完整MacDock-LICENSE.txt保持不变。
 
 <!-- 编号：5：修改；主要修改内容：列明0.1.4实际参考的音乐、岛体几何、固定、亮度和通知文件；修改目的：履行MIT义务并明确自行实现/禁区；完成后简述：保留完整许可，不搬无关模块。 -->
+
+## 0.1.5 实际参考
+
+继续只读对照MacDock v3.2.0 /81bf134（MIT，Copyright (c) 2026 爱运动的Cc）：`src/shell/Launcher.cpp`的恢复最小化、AttachThreadInput/BringWindowToTop/SetForegroundWindow和AUMID/AppsFolder/Explorer兜底；`src/shell/AppResolver.cpp`的注册身份与EXE/快捷方式分离；`src/shell/NotificationFeed.cpp`的PrimaryId来源；`src/ui/NotificationCenterWindow.cpp`的卡片命中/点击回调；`src/dock/DockWindow.cpp`的RenderMusicSlotSurface封面/字号/圆角/色彩。按Rust模块组织并补充窗口级AUMID、唯一候选和诊断；不是复制C++，原版通知点击回调本身不等于本项目的应用激活。胶囊本轮按用户要求扩为272DIP并常显三个控制按钮，媒体命令沿用既有GSMTC服务。
+
+未移植任务栏或Gamma代码；完整MacDock-LICENSE.txt原文不变并继续随源码/安装包分发。
+
+<!-- 编号：6：修改；主要修改内容：列出0.1.5新增Launcher与实际复读通知/胶囊来源；修改目的：履行MIT义务；完成后简述：只适配获准功能，无无关C++移植。 -->

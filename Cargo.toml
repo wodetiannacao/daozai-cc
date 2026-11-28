@@ -3,7 +3,7 @@ members = ["crates/core", "crates/app"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -38,3 +38,5 @@ strip = "debuginfo"
 # 完成后简述：安装器及工作区版本一致。
 
 # 编号：5：修改；主要修改内容：版本同步0.1.4；修改目的：交付已确认方案；完成后简述：普通EXE/Inno及原安装标识不变。
+
+# 编号：6：修改；主要修改内容：版本升至0.1.5；修改目的：交付通知激活、跟随和音乐控制修复；完成后简述：安装标识不变。

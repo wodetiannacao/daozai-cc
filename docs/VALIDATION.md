@@ -227,3 +227,32 @@ Windows 目标使用 `+crt-static`，避免额外要求用户预装 Visual C++ R
 检查日志：仓库外同级 `daozai-cc-logs/v014-test.log`、`v014-check.log`、`v014-clippy.log`、`v014-fmt.log`，临时目录在其tmp/。本轮未生成Setup.exe、未触发远程Actions、未推送、未发Release、未改远程/计费。用户核对后推送才会由现有工作流产出 `DaozaiCC-Setup-0.1.4-x64.exe` 等artifact。
 
 <!-- 编号：6：修改；主要修改内容：记录0.1.4的36项回归、完整检查、自查修复与实机限制；修改目的：区分可证明结果和待验收行为；完成后简述：本地提交交付，不推送。 -->
+
+## 第七轮：0.1.5 三项本机反馈修复（2026-11-28）
+
+基线9e5f6ab；详情与本机复验见 [V015-FIXES.md](V015-FIXES.md)。
+
+| 检查 | 最终结果 |
+|---|---|
+| `cargo test` | 通过：43项核心测试，0失败；Linux应用/doc-test各0项 |
+| `cargo check --target x86_64-pc-windows-msvc --all-targets` | 通过：含窗口属性AUMID、LOCAL_SERVER、AppsFolder枚举/Explorer及DeferWindowPos |
+| `cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings` | 通过，零警告 |
+| `cargo fmt --all` / `cargo fmt --all -- --check` | 通过 |
+| `git diff --check` | 通过 |
+| 版本与材料 | Cargo/lock/Setup默认0.1.5、EXE/可选MSIX0.1.5.0，原安装AppId/最低权限不变；Inno保留BOM和Pascal注释；原MIT许可、抑制/源库只读实现、工作流未改 |
+
+核心回归新增/更新：注册ID允许空格/括号/Unicode，危险协议/命令/参数拒绝；运行窗口优先、窗口失败后走完AUMID/Shell/Explorer/EXE；桌面Handler末段和唯一进程名/标题匹配、同名歧义及浏览器标题拒绝；连续展开/收回、暂时空区域/微小尺寸保留、实际运动可延长保护、停止后220ms超时/真隐藏立即清除；region暂失沿用DIP留白并立即随宽度/DPI；272DIP贴边布局与三按钮28×32DIP命中区不重叠。
+
+| 自查级别 | 发现与实际影响 | 处理与复查 |
+|---|---|---|
+| 高危 | 原窗口失败提前返回，身份字符过严、仅进程AUMID及INPROC管理器会让桌面通知无法打开 | 放宽安全注册ID、窗口属性优先、唯一身份桥接、LOCAL_SERVER与完整步骤执行器；Linux覆盖失败继续和危险输入，Windows检查通过 |
+| 中等 | 名字宽松匹配可能误开浏览器标签或同名软件 | 仅有界唯一候选/完整标题前缀，排除通用浏览器/宿主，不在不完整AppsFolder枚举中按名字选择，不执行toast payload；真实注册/权限仍需日志复验 |
+| 中等 | 合并HIDE/SHOW仍先销毁canvas；空区域/alpha和region→整个HWND切换造成闪烁/横跳 | 只应用当前硬隐藏状态，暂态保留画布和有效几何；缓存DIP区域留白，左右同批移动，不重复SHOW/改Z序；连续序列纯逻辑测试通过，实际动画待测 |
+| 中等 | 运动采样静止120ms过早停掉，会让220ms隐藏保护等到5秒维护才到期 | 不确定期单独保留完整截止期限，实际几何仍变才续期，静止后撤销；测试超时/隐藏恢复通过。无空闲16ms计时器 |
+| 轻微 | 按钮点击后已入队悬停WM_TIMER仍可能打开控台；媒体可用性原读取主面板快照 | 控制区取消悬停，定时器复核期限/当前命中；直接读取共享媒体会话/能力位。绘制与命中分开避免重叠；实机点击和视觉待验收 |
+
+自查未发现遗留确定性编译/测试失败。无Windows、Grok Bot、岛仔真实窗口、真实硬件或ISCC，未运行应用/安装包、未生成Setup、未触发远程CI；不能声称通知已在Grok实机打开、展开完全无闪、CPU/GPU指标已达标。若第三方在展开期间真的跨消息关闭WS_VISIBLE，仍按真实隐藏处理，需实机窗口记录进一步区分；固定透明HWND内纯合成且无公开几何变化也无法靠Win32追踪内部岛体。COM/Shell单次调用可能超过枚举预算，Shell接受启动不等于已成功展示窗口；同名歧义/权限错误如实失败保留卡片。
+
+日志：`%LOCALAPPDATA%\DaozaiCC\logs\notice-activate.log`，当前/上一份约256KiB×2，设置显示完整路径；不记录通知/窗口标题、正文或歌词。旧`toast-hide.log`及三秒恢复原生横幅不变。检查日志在仓库外同级`daozai-cc-logs/v015-{test,check,clippy,fmt}.log`，临时目录位于其tmp/。未push、未改远程/计费；本轮只本地提交。Windows待验收重点为Grok通知运行/最小化/退出激活、展开/收回多屏同步、胶囊三按钮和D盘覆盖安装。
+
+<!-- 编号：7：修改；主要修改内容：记录0.1.5根因、自查、43项核心测试及完整检查；修改目的：保留可复盘证据且不替代Windows验收；完成后简述：公开兼容边界，本地提交交付。 -->
