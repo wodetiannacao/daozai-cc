@@ -22,11 +22,155 @@ use windows::{
     core::*,
 };
 
+// 前台程序在同一 HWND 内切换全屏时，不一定有 FOREGROUND 事件。仅观察该线程，
+// 且只在这个顶层 HWND 的“覆盖整屏”布尔值改变时唤醒；它本身从不是岛隐藏的证据。
+pub const FULLSCREEN_EDGE: u32 = WM_APP + 24;
+static FG: AtomicIsize = AtomicIsize::new(0);
+static COVERS: AtomicBool = AtomicBool::new(false);
+unsafe fn covers_monitor(w: HWND) -> bool {
+    let mut r = RECT::default();
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetWindowRect(w, &mut r).is_err()
+        || !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+    {
+        return false;
+    }
+    let m = info.rcMonitor;
+    r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+}
+unsafe extern "system" fn foreground_location(
+    _: HWINEVENTHOOK,
+    _: u32,
+    w: HWND,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    if object != OBJID_WINDOW.0
+        || child != 0
+        || w.0 as isize != FG.load(Ordering::Acquire)
+        || GetForegroundWindow() != w
+    {
+        return;
+    }
+    let now = covers_monitor(w);
+    let sink = SINK.load(Ordering::Acquire);
+    if COVERS.swap(now, Ordering::AcqRel) != now && sink != 0 {
+        let _ = PostMessageW(Some(hwnd(sink)), FULLSCREEN_EDGE, WPARAM(0), LPARAM(0));
+    }
+}
 pub const DIRTY_MESSAGE: u32 = WM_APP + 10;
 static SINK: AtomicIsize = AtomicIsize::new(0);
 static POSTED: AtomicBool = AtomicBool::new(false);
 static SHELL_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static ISLAND: AtomicIsize = AtomicIsize::new(0);
+// 同 PID 的已知分层显示 HWND，独立顶层窗而非主窗的 child。只在发现/事件时更新。
+static LAYERS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+fn remember_layer(window: HWND) {
+    let mut v = LAYERS.lock().unwrap_or_else(|e| e.into_inner());
+    let raw = window.0 as isize;
+    if !v.contains(&raw) && v.len() < 16 {
+        v.push(raw);
+    }
+}
+fn discover_layers(owner: HWND) {
+    let mut list = Vec::new();
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(owner, Some(&mut pid));
+        let mut after = None;
+        for _ in 0..64 {
+            let Ok(w) = FindWindowExW(None, after, w!("DaozaiLayeredDisplay"), PCWSTR::null())
+            else {
+                break;
+            };
+            after = Some(w);
+            let mut other = 0;
+            GetWindowThreadProcessId(w, Some(&mut other));
+            if other == pid && list.len() < 16 {
+                list.push(w.0 as isize);
+            }
+        }
+    }
+    *LAYERS.lock().unwrap_or_else(|e| e.into_inner()) = list;
+}
+#[derive(Clone, Copy, Debug)]
+pub struct DisplayPeer {
+    pub hwnd: isize,
+    pub visible: bool,
+    pub rect: Rect,
+}
+fn display_peer(owner: HWND, actual: Option<Rect>) -> Option<DisplayPeer> {
+    let mut result = None;
+    let mut visible_count = 0;
+    let mut count = 0;
+    let layers = LAYERS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    unsafe {
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(owner, Some(&mut pid));
+        for &raw in layers.iter() {
+            let w = hwnd(raw);
+            let mut other = 0;
+            let mut box_ = RECT::default();
+            if GetWindowThreadProcessId(w, Some(&mut other)) != thread
+                || other != pid
+                || pid == 0
+                || class(w) != "DaozaiLayeredDisplay"
+                || GetWindowRect(w, &mut box_).is_err()
+                // 极小/空 owner 于交接时仍可能有上一帧；上游令显示窗紧贴 owner 上方。
+                || !(actual.is_some_and(|r|r.intersects(rect(box_))) || GetWindow(w,GW_HWNDNEXT).ok()==Some(owner))
+            {
+                continue;
+            }
+            count += 1;
+            let mut cloak = 0u32;
+            let _ = DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloak as *mut _ as _, 4);
+            let visible = IsWindowVisible(w).as_bool()
+                && !IsIconic(w).as_bool()
+                && cloak == 0
+                && box_.right > box_.left
+                && box_.bottom > box_.top
+                && !MonitorFromRect(&box_, MONITOR_DEFAULTTONULL).is_invalid();
+            if visible {
+                visible_count += 1;
+            }
+            if result.is_none() || visible {
+                result = Some(DisplayPeer {
+                    hwnd: raw,
+                    visible,
+                    rect: rect(box_),
+                });
+            }
+        }
+    }
+    if visible_count == 1 || count == 1 {
+        result
+    } else {
+        None
+    }
+}
+
+/// 只读岛层级：只在本方窗口确实排在岛之后时，把本方窗口放到岛的前一个位置。
+/// 返回的 HWND 是插入参考，绝不移动它。保留更上层的其它应用，不反复全局置顶。
+pub fn above_island(side: HWND, island: HWND, topmost: bool) -> Option<HWND> {
+    unsafe {
+        let mut cur = island;
+        for _ in 0..256 {
+            cur = GetWindow(cur, GW_HWNDNEXT).ok()?;
+            if cur == side {
+                let prev = GetWindow(island, GW_HWNDPREV).ok().filter(|w| {
+                    (GetWindowLongPtrW(*w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0) == topmost
+                });
+                return Some(prev.unwrap_or(if topmost { HWND_TOPMOST } else { HWND_TOP }));
+            }
+        }
+    }
+    None
+}
 static PENDING: Mutex<(Vec<(u32, isize)>, bool)> = Mutex::new((Vec::new(), false));
 pub fn take_events() -> (Vec<(u32, isize)>, bool) {
     // 先清除合并标志；并发到达的事件会再发消息，不能丢失唤醒。
@@ -36,6 +180,7 @@ pub fn take_events() -> (Vec<(u32, isize)>, bool) {
 }
 pub struct Hooks {
     global: Vec<HWINEVENTHOOK>,
+    foreground_location: Option<HWINEVENTHOOK>,
     location: Option<HWINEVENTHOOK>,
     state: Option<HWINEVENTHOOK>,
     shell_locations: Vec<(u32, HWINEVENTHOOK)>,
@@ -71,6 +216,7 @@ impl Hooks {
         }
         Self {
             global: hooks,
+            foreground_location: None,
             location: None,
             state: None,
             shell_locations: Vec::new(),
@@ -80,6 +226,39 @@ impl Hooks {
     }
 }
 impl Hooks {
+    pub fn watch_foreground(&mut self, enabled: bool) {
+        unsafe {
+            let w = if enabled {
+                GetForegroundWindow()
+            } else {
+                HWND::default()
+            };
+            let raw = w.0 as isize;
+            if FG.swap(raw, Ordering::AcqRel) == raw {
+                return;
+            }
+            if let Some(h) = self.foreground_location.take() {
+                let _ = UnhookWinEvent(h);
+            }
+            let mut pid = 0;
+            let tid = GetWindowThreadProcessId(w, Some(&mut pid));
+            if tid != 0 && pid != 0 && pid != GetCurrentProcessId() {
+                COVERS.store(covers_monitor(w), Ordering::Release);
+                let h = SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    None,
+                    Some(foreground_location),
+                    pid,
+                    tid,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                if !h.is_invalid() {
+                    self.foreground_location = Some(h);
+                }
+            }
+        }
+    }
     pub fn watch_shell(&mut self, window: HWND) {
         let cls = class(window);
         if !["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"].contains(&cls.as_str()) {
@@ -155,7 +334,7 @@ impl Hooks {
             }
             let state = unsafe {
                 SetWinEventHook(
-                    EVENT_OBJECT_STATECHANGE,
+                    EVENT_OBJECT_REORDER,
                     EVENT_OBJECT_STATECHANGE,
                     None,
                     Some(event),
@@ -173,6 +352,7 @@ impl Hooks {
 }
 impl Drop for Hooks {
     fn drop(&mut self) {
+        self.watch_foreground(false);
         SINK.store(0, Ordering::Relaxed);
         ISLAND.store(0, Ordering::Release);
         if let Some(hook) = self.location.take() {
@@ -232,10 +412,14 @@ unsafe extern "system" fn event(
             | EVENT_OBJECT_HIDE
             | EVENT_OBJECT_LOCATIONCHANGE
             | EVENT_OBJECT_STATECHANGE
+            | EVENT_OBJECT_REORDER
             | EVENT_OBJECT_NAMECHANGE
             | EVENT_OBJECT_CLOAKED
             | EVENT_OBJECT_UNCLOAKED
     ) {
+        return;
+    }
+    if event == EVENT_OBJECT_REORDER && !is_island_event(window) {
         return;
     }
     if [EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_STATECHANGE].contains(&event)
@@ -343,15 +527,17 @@ pub struct IslandAnchor {
     pub cloak: Option<u32>,
     pub alpha: Option<u8>,
     pub region_kind: i32,
+    pub display: Option<DisplayPeer>,
     pub topmost: bool,
     pub body: Option<Rect>,
 }
 impl IslandAnchor {
     pub fn diagnostic(&self) -> String {
         format!(
-            "hwnd={:x} pid={} visible={} iconic={} cloak={:?} alpha={:?} hard_hidden={:?} actual={:?} dwm={:?} region_kind={} region={:?} body={:?} work={:?} monitor={:x} dpi={}",
+            "hwnd={:x} pid={} layer={:?} visible={} iconic={} cloak={:?} alpha={:?} hard_hidden={:?} actual={:?} dwm={:?} region_kind={} region={:?} body={:?} work={:?} monitor={:x} dpi={}",
             self.hwnd,
             self.pid,
+            self.display,
             self.ws_visible,
             self.iconic,
             self.cloak,
@@ -390,14 +576,17 @@ pub fn island_anchor(window: HWND) -> IslandAnchor {
         let bounded = GetRgnBox(handle, &mut box_rect);
         let _ = DeleteObject(handle.into());
         let region = actual.and_then(|r| {
+            // 裁剪交接的本地区域可能越过客户框；只保留与当前 HWND 的交集，绝不跳到预留画布。
+            box_rect.left = box_rect.left.max(0);
+            box_rect.top = box_rect.top.max(0);
+            box_rect.right = box_rect.right.min(r.w);
+            box_rect.bottom = box_rect.bottom.min(r.h);
             if kind.0 != ERROR
                 && kind != NULLREGION
                 && bounded.0 != ERROR
                 && bounded != NULLREGION
-                && box_rect.left >= 0
-                && box_rect.top >= 0
-                && box_rect.right <= r.w
-                && box_rect.bottom <= r.h
+                && box_rect.right > box_rect.left
+                && box_rect.bottom > box_rect.top
             {
                 Some(Rect {
                     x: r.x + box_rect.left,
@@ -424,6 +613,7 @@ pub fn island_anchor(window: HWND) -> IslandAnchor {
                     .then_some(a)
             })
             .flatten();
+        let display = display_peer(window, actual);
         let ws_visible = IsWindowVisible(window).as_bool();
         let iconic = IsIconic(window).as_bool();
         let hidden = if pid == 0 || !IsWindow(Some(window)).as_bool() {
@@ -443,7 +633,12 @@ pub fn island_anchor(window: HWND) -> IslandAnchor {
         }) {
             Some("off-screen")
         } else {
-            None
+            daozai_cc_core::island::render_hidden(
+                kind == NULLREGION,
+                actual.is_some_and(|r| r.w == 0 || r.h == 0),
+                alpha,
+                display.map(|d| d.visible),
+            )
         };
         IslandAnchor {
             hwnd: window.0 as isize,
@@ -455,6 +650,7 @@ pub fn island_anchor(window: HWND) -> IslandAnchor {
             monitor: work.1.0 as isize,
             work: work.0,
             hidden,
+            display,
             ws_visible,
             iconic,
             cloak,
@@ -465,7 +661,7 @@ pub fn island_anchor(window: HWND) -> IslandAnchor {
         }
     }
 }
-/// 仅岛自身或同进程、属于已确认窗口树的事件才能触发高优先级跟随。
+/// 岛窗口树及已知同进程渲染层的事件才触发高优先级跟随；底板显隐仅作唤醒。
 pub fn is_island_event(window: HWND) -> bool {
     let root = ISLAND.load(Ordering::Acquire);
     if root == 0 {
@@ -475,7 +671,20 @@ pub fn is_island_event(window: HWND) -> bool {
         let (mut a, mut b) = (0, 0);
         GetWindowThreadProcessId(window, Some(&mut a));
         GetWindowThreadProcessId(hwnd(root), Some(&mut b));
-        a != 0 && a == b && (window == hwnd(root) || IsChild(hwnd(root), window).as_bool())
+        if a == 0 || a != b {
+            return false;
+        }
+        if window == hwnd(root) || IsChild(hwnd(root), window).as_bool() {
+            return true;
+        }
+        match class(window).as_str() {
+            "DaozaiLayeredDisplay" => {
+                remember_layer(window);
+                true
+            }
+            "DaozaiGlassBackdrop" => true,
+            _ => false,
+        }
     }
 }
 pub struct IslandMatch {
@@ -525,6 +734,9 @@ pub fn find_island(config: &Island, previous: Option<isize>) -> IslandMatch {
     } else {
         None
     };
+    if let Some(raw) = selected {
+        discover_layers(hwnd(raw));
+    }
     let mut anchor = selected.map(|h| island_anchor(hwnd(h)));
     // 部分应用交替显示同名顶层窗。仅接续已确认进程中唯一可见、同名且通过进程提示的替身。
     // 多个可见候选仍保留原选择，不按 Z 序猜测。
@@ -720,6 +932,39 @@ fn window_app_id(window: HWND) -> Option<String> {
         value.filter(|v| !v.is_empty())
     }
 }
+/// 从已知应用组取点击时仍属相同 PID 的窗口；MRU 顺序不变，最小化标志不取缓存。
+pub fn live_group(group: &[AppWindow]) -> (Vec<AppWindow>, isize) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let live = group
+            .iter()
+            .filter_map(|w| {
+                let h = hwnd(w.handle);
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid == 0 || pid != w.pid || !IsWindowVisible(h).as_bool() {
+                    return None;
+                }
+                let mut w = w.clone();
+                w.minimized = IsIconic(h).as_bool();
+                Some(w)
+            })
+            .collect();
+        (live, fg.0 as isize)
+    }
+}
+pub fn minimize_foreground(w: &AppWindow) -> bool {
+    unsafe {
+        let h = hwnd(w.handle);
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        pid != 0
+            && pid == w.pid
+            && GetForegroundWindow() == h
+            && !IsIconic(h).as_bool()
+            && ShowWindowAsync(h, SW_MINIMIZE).as_bool()
+    }
+}
 pub fn activate(window: &AppWindow) -> bool {
     activate_detailed(window, |_| {})
 }
@@ -819,3 +1064,5 @@ pub fn activate_detailed(window: &AppWindow, mut log: impl FnMut(&str)) -> bool 
 // 完成后简述：线程附加RAII解绑，只激活经PID核对的应用窗口；不触及任务栏。
 
 // 编号：5：修改；主要修改内容：单次采集窗口可见证据和几何、过滤自身 PID；修改目的：把合成信号与真正隐藏分开；完成后简述：DWM 边框和分层 alpha 只供诊断，不作为隐藏依据。
+
+// 编号：6：修改；主要修改内容：关联同线程分层显示窗、识别空区域、按相对层级摆位，点击时核验前台 PID；修改目的：区分隐藏与合成交接；完成后简述：只移动自家浮层，最小化仅作用于用户点击的应用。

@@ -54,7 +54,8 @@ const FEEDBACK: usize = 6;
 const MUSIC_HOVER: usize = 7;
 const MUSIC_DISMISS: usize = 8;
 const MUSIC_PROGRESS: usize = 9;
-const CONFIRM_HIDE: usize = 10;
+const FOLLOW_RECHECK: usize = 10;
+const SHELL_RECHECK: usize = 11;
 const MUSIC: isize = 4;
 const MUSIC_POPUP: isize = 5;
 const TAIL: isize = 1;
@@ -232,6 +233,39 @@ impl Surface {
             dpi,
             topmost,
         })
+    }
+    fn side_plan(
+        &self,
+        rect: Rect,
+        dpi: u32,
+        topmost: bool,
+        anchor: Option<&desktop::IslandAnchor>,
+    ) -> Option<Placement> {
+        let planned = self.plan(rect, dpi, topmost);
+        let Some(a) = anchor.filter(|a| {
+            a.hidden.is_none()
+                && (a.actual.is_some_and(|r| r.intersects(rect))
+                    || a.display
+                        .is_some_and(|d| d.visible && d.rect.intersects(rect)))
+        }) else {
+            return planned;
+        };
+        let front = a.display.filter(|d| d.visible).map_or(a.hwnd, |d| d.hwnd);
+        let Some(after) = desktop::above_island(self.window, hwnd(front), topmost) else {
+            return planned;
+        };
+        let mut item = planned.unwrap_or(Placement {
+            content: rect,
+            dpi,
+            topmost,
+            window: self.window,
+            after,
+            rect,
+            flags: SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        });
+        item.after = after;
+        item.flags &= !SWP_NOZORDER;
+        Some(item)
     }
     fn place(&mut self, rect: Rect, dpi: u32, topmost: bool) -> Result<()> {
         if let Some(item) = self.plan(rect, dpi, topmost) {
@@ -483,6 +517,9 @@ struct Controller {
     // 与缓存几何一起保留其目标和显示器，避免在复核/重现时把副屏坐标套到主屏。
     last_good_anchor: Option<desktop::IslandAnchor>,
     follow_visibility: daozai_cc_core::island::FollowVisibility,
+    shape: daozai_cc_core::island::ShapeSettle,
+    shell_recheck: Option<Instant>,
+    late_region_ms: Option<u64>,
     region_bounds: daozai_cc_core::island::RegionBounds,
     follow_clock: Instant,
     follow_log: super::follow_log::FollowLog,
@@ -733,7 +770,8 @@ fn run_inner() -> std::result::Result<(), String> {
             MUSIC_HOVER,
             MUSIC_DISMISS,
             MUSIC_PROGRESS,
-            CONFIRM_HIDE,
+            FOLLOW_RECHECK,
+            SHELL_RECHECK,
         ] {
             let _ = KillTimer(Some(host), id);
         }
@@ -812,6 +850,9 @@ impl Controller {
             island_anchor: None,
             last_good_anchor: None,
             follow_visibility: Default::default(),
+            shape: Default::default(),
+            shell_recheck: None,
+            late_region_ms: None,
             region_bounds: Default::default(),
             follow_clock: Instant::now(),
             follow_log,
@@ -996,8 +1037,11 @@ impl Controller {
         let position_only = event.is_some();
         if self.locked {
             self.follow_visibility = Default::default();
+            self.shape = Default::default();
+            self.late_region_ms = None;
             self.island_rect = None;
             self.follow_at = None;
+            self.shell_recheck = None;
             self.tail.hide();
             self.hide_music();
             self.configure_media();
@@ -1013,8 +1057,9 @@ impl Controller {
                 }
             }
         }
-        let verify_replacement =
-            event.is_some_and(|(kind, _)| kind == WM_TIMER) && self.settings.candidates.len() > 1;
+        let verify_replacement = event.is_some_and(|(kind, _)| kind == WM_TIMER)
+            && self.follow_visibility.hide_at_ms().is_some()
+            && self.settings.candidates.len() > 1;
         let discover = verify_replacement
             || !position_only
                 && (self.discover_island
@@ -1044,9 +1089,12 @@ impl Controller {
         {
             self.region_bounds = Default::default();
             self.follow_visibility = Default::default();
+            self.shape = Default::default();
+            self.late_region_ms = None;
             self.last_good_anchor = None;
         }
-        let previous_deadline = self.follow_at;
+        let was_hiding = self.follow_visibility.hide_at_ms().is_some();
+        let was_settling = self.shape.deadline().is_some();
         let previous_body = self.island_rect;
         let old_sides = (
             self.tail.shown.then_some(self.tail.rect),
@@ -1055,7 +1103,10 @@ impl Controller {
         let now_ms = self.follow_clock.elapsed().as_millis() as u64;
         if let Some(a) = &mut found.anchor {
             self.island_pid = a.pid;
-            if a.hidden.is_none() {
+            // 分层桥仍有画面而主窗 region 已清空时，不能把整块透明预留画布当成新岛体。
+            if a.hidden.is_none()
+                && (a.region_kind != NULLREGION.0 || self.last_good_anchor.is_none())
+            {
                 a.body = self.region_bounds.anchor(
                     a.actual,
                     a.region,
@@ -1066,17 +1117,65 @@ impl Controller {
             }
         }
         let sample = found.anchor.as_ref().and_then(|a| a.body);
-        if sample.is_some() {
+        let hidden = found.anchor.as_ref().is_none_or(|a| a.hidden.is_some());
+        let change_screen = found
+            .anchor
+            .as_ref()
+            .zip(self.last_good_anchor.as_ref())
+            .is_some_and(|(a, b)| (a.monitor, a.dpi) != (b.monitor, b.dpi));
+        let translation = self
+            .last_good_anchor
+            .as_ref()
+            .and_then(|a| a.actual)
+            .zip(found.anchor.as_ref().and_then(|a| a.actual))
+            .zip(self.island_rect.zip(sample))
+            .is_some_and(|((of, nf), (ob, nb))| {
+                daozai_cc_core::island::translated_together(of, nf, ob, nb)
+            });
+        let placement_sample = self.shape.observe(
+            now_ms,
+            self.island_rect,
+            sample,
+            change_screen || translation && self.shape.deadline().is_none(),
+        );
+        if sample.is_some() && self.shape.deadline().is_none() {
             self.last_good_anchor.clone_from(&found.anchor);
         }
-        self.island_rect = self.follow_visibility.resolve(
-            now_ms,
-            found.anchor.as_ref().is_none_or(|a| a.hidden.is_some()),
-            sample,
-        );
+        self.island_rect = self
+            .follow_visibility
+            .resolve(now_ms, hidden, placement_sample);
+        // 原生 WINDOWPOS 可能先到，随后 SetWindowRgn 仅改剪区而无第二条位置消息。
+        // 仅这种“事件到达但还没有候选变化”补一次尾读，计时器本身不重新预约。
+        if hidden
+            || self.shape.deadline().is_some()
+            || self.late_region_ms.is_some_and(|t| now_ms >= t)
+        {
+            self.late_region_ms = None;
+        }
+        if !hidden
+            && (!translation || previous_body == sample)
+            && self.shape.deadline().is_none()
+            && event.is_some_and(|(k, _)| {
+                matches!(
+                    k,
+                    EVENT_OBJECT_LOCATIONCHANGE
+                        | EVENT_OBJECT_SHOW
+                        | EVENT_OBJECT_UNCLOAKED
+                        | EVENT_OBJECT_STATECHANGE
+                        | EVENT_OBJECT_REORDER
+                )
+            })
+        {
+            self.late_region_ms =
+                Some(now_ms.saturating_add(daozai_cc_core::island::ShapeSettle::QUIET_MS));
+        }
         self.follow_at = self
             .follow_visibility
             .hide_at_ms()
+            .into_iter()
+            .chain(self.shape.deadline())
+            .chain(self.late_region_ms)
+            .min()
             .map(|ms| self.follow_clock + Duration::from_millis(ms));
         self.island = found.selected;
         self.island_anchor = found.anchor;
@@ -1144,11 +1243,19 @@ impl Controller {
             .last_good_anchor
             .as_ref()
             .map_or(self.tail.topmost, |a| a.topmost);
-        let tail = self
-            .tail_layout
-            .and_then(|t| self.tail.plan(t.rect, dpi, topmost));
+        let tail = self.tail_layout.and_then(|t| {
+            self.tail
+                .side_plan(t.rect, dpi, topmost, self.island_anchor.as_ref())
+        });
         let music_rect = self.music_rect();
-        let music = music_rect.and_then(|r| self.music.plan(r, dpi, topmost));
+        let music = music_rect.and_then(|r| {
+            self.music
+                .side_plan(r, dpi, topmost, self.island_anchor.as_ref())
+        });
+        let z_repair = [tail, music]
+            .iter()
+            .flatten()
+            .any(|p| !p.flags.contains(SWP_NOZORDER));
         let result = match (tail, music) {
             (Some(t), Some(m)) if apply_batch(&[t, m]).is_ok() => {
                 self.tail.placed(t);
@@ -1185,11 +1292,14 @@ impl Controller {
         {
             self.configure_media();
         }
-        let transition = previous_deadline != self.follow_at
+        let transition = was_hiding != self.follow_visibility.hide_at_ms().is_some()
+            || was_settling != self.shape.deadline().is_some()
             || old_sides.0.is_some() != new_sides.0.is_some()
             || old_sides.1.is_some() != new_sides.1.is_some();
-        let state = if self.follow_at.is_some() {
+        let state = if self.follow_visibility.hide_at_ms().is_some() {
             "pending-hide"
+        } else if self.shape.deadline().is_some() {
+            "pending-shape"
         } else if self.island_rect.is_none() {
             "hidden"
         } else if sample.is_none() {
@@ -1199,15 +1309,18 @@ impl Controller {
         };
         if transition || event.is_some() || discover || old_sides != new_sides {
             self.follow_log.record(transition, || {
+                let committed=self.island_rect;
                 let source = match event {
                     None => "maintenance/discovery/layout".into(),
-                    Some((WM_TIMER,_)) => "hide-recheck".into(),
+                    Some((WM_TIMER,0)) => "shape/hide-recheck".into(),
+                    Some((WM_TIMER,_)) => "foreground-recheck".into(),
+                    Some((desktop::FULLSCREEN_EDGE,_)) => "foreground-size-edge".into(),
                     Some((kind,raw)) => format!("WinEvent:0x{kind:x} source_hwnd={raw:x}"),
                 };
                 let anchor=self.island_anchor.as_ref().map_or_else(||"hwnd=none pid=0".into(),|a|a.diagnostic());
                 let (t0,m0)=old_sides; let (t1,m1)=new_sides;
                 let tail=side_change(t0,t1); let music=side_change(m0,m1);
-                format!("source={source} own=false {anchor} decision={state} tail={tail} {t0:?}->{t1:?} music={music} {m0:?}->{m1:?}")
+                format!("source={source} own=false {anchor} decision={state} placed_body={committed:?} z_repair={} tail={tail} {t0:?}->{t1:?} music={music} {m0:?}->{m1:?}",z_repair)
             });
         }
         if self.panel_open && self.panel_from_dot {
@@ -1233,6 +1346,7 @@ impl Controller {
         if (!position_only || discover || self.discover_island)
             && let Some(hooks) = &mut self.hooks
         {
+            hooks.watch_foreground(self.island.is_some() && !self.locked);
             let live = hooks.watch_island(
                 self.island,
                 if self.island.is_some() {
@@ -1261,6 +1375,7 @@ impl Controller {
                     self.work,
                     self.dpi,
                     (self.config.island.offset_x, self.config.island.offset_y),
+                    self.tail_layout.map(|t| t.rect),
                 )
             })
             .is_some();
@@ -1307,14 +1422,19 @@ impl Controller {
                     self.work,
                     self.dpi,
                     (self.config.island.offset_x, self.config.island.offset_y),
+                    self.tail_layout.map(|t| t.rect),
                 )
             })
     }
     fn position_music(&mut self) -> Result<()> {
         let old = self.music.shown.then_some(self.music.rect);
         let music = self.music_rect();
-        if let Some(r) = music {
-            self.music.place(r, self.dpi, self.tail.topmost)?;
+        if let Some(r) = music
+            && let Some(p) =
+                self.music
+                    .side_plan(r, self.dpi, self.tail.topmost, self.island_anchor.as_ref())
+        {
+            self.music.place_one(p)?;
         }
         self.finish_music(music.is_some())?;
         if old != music {
@@ -1889,7 +2009,8 @@ impl Controller {
         self.arm(MUSIC_HOVER, self.music_hover);
         self.arm(MUSIC_DISMISS, self.music_leave);
         self.arm(MUSIC_PROGRESS, self.progress_at);
-        self.arm(CONFIRM_HIDE, self.follow_at);
+        self.arm(FOLLOW_RECHECK, self.follow_at);
+        self.arm(SHELL_RECHECK, self.shell_recheck);
         self.arm(
             TOAST,
             self.suppress
@@ -2346,7 +2467,13 @@ impl Controller {
                             }
                             NOTICE => self.tick()?,
                             TOAST => self.process_suppression(),
-                            CONFIRM_HIDE => {
+                            SHELL_RECHECK => {
+                                if self.shell_recheck.is_some_and(|t| Instant::now() >= t) {
+                                    self.shell_recheck = None;
+                                    self.follow_impl(Some((WM_TIMER, 1)))?;
+                                }
+                            }
+                            FOLLOW_RECHECK => {
                                 if self.follow_at.is_some() {
                                     self.follow_impl(Some((WM_TIMER, 0)))?;
                                 }
@@ -2407,6 +2534,15 @@ impl Controller {
                 }
                 mouse::CORNER_CHANGED => {
                     self.corner_changed();
+                    return true;
+                }
+                desktop::FULLSCREEN_EDGE => {
+                    if !self.locked && self.island.is_some() {
+                        if let Err(e) = self.follow_impl(Some((desktop::FULLSCREEN_EDGE, 0))) {
+                            self.feedback(&e.to_string());
+                        }
+                        self.shell_recheck = Some(Instant::now() + Duration::from_millis(680));
+                    }
                     return true;
                 }
                 desktop::DIRTY_MESSAGE => {
@@ -2508,6 +2644,13 @@ impl Controller {
                         self.feedback(&error.to_string());
                     }
                     if foreground {
+                        if let Some(hooks) = &mut self.hooks {
+                            hooks.watch_foreground(self.island.is_some() && !self.locked);
+                        }
+                        // 岛仔自己的全屏状态采样为 500ms。无独立显示窗时 SetWindowRgn 未必有 SHOW/HIDE。
+                        if !self.locked && self.island.is_some() {
+                            self.shell_recheck = Some(Instant::now() + Duration::from_millis(680));
+                        }
                         self.dismiss_deactivated();
                     }
                     self.process_suppression();
@@ -2535,6 +2678,9 @@ impl Controller {
                 WM_WTSSESSION_CHANGE => {
                     if message.wParam.0 as u32 == WTS_SESSION_LOCK {
                         self.locked = true;
+                        if let Some(h) = &mut self.hooks {
+                            h.watch_foreground(false);
+                        }
                         self.suppress.record("暂停：会话锁定");
                         self.configure_mouse();
                         self.corner_changed();
@@ -2543,7 +2689,10 @@ impl Controller {
                         self.queue.reset();
                         self.close_panel();
                         self.follow_visibility = Default::default();
+                        self.shape = Default::default();
+                        self.late_region_ms = None;
                         self.follow_at = None;
+                        self.shell_recheck = None;
                         self.island_rect = None;
                         self.follow_log.record(true, || {
                             "source=session-lock decision=hide (privacy)".into()
@@ -3158,14 +3307,29 @@ impl Controller {
                     }
                 }
                 Action::App(key) => {
-                    let target = self
-                        .apps
-                        .iter()
-                        .find(|a| a.key == key)
-                        .and_then(|a| a.windows.first())
-                        .cloned();
-                    if let Some(window) = target {
-                        self.switch(&window);
+                    use daozai_cc_core::model::{IconClick, icon_click};
+                    let app = self.apps.iter().find(|a| a.key == key);
+                    let (group, fg) = app
+                        .map(|a| desktop::live_group(&a.windows))
+                        .unwrap_or_default();
+                    if let Some(click) = icon_click(&group, fg) {
+                        match click {
+                            IconClick::Activate(i) => {
+                                self.switch(&group[i]);
+                            }
+                            IconClick::Minimize(i) => {
+                                if desktop::minimize_foreground(&group[i]) {
+                                    self.overflow.hide();
+                                    self.popup = None;
+                                } else {
+                                    self.feedback("窗口或前台状态已变化，未最小化。请再点一次。");
+                                    unsafe {
+                                        let _ = ShowWindow(self.settings.hwnd, SW_SHOWNOACTIVATE);
+                                    }
+                                }
+                                self.apps_dirty = true;
+                            }
+                        }
                     } else if let Some(pin) = self
                         .config
                         .apps
@@ -4092,3 +4256,5 @@ fn monitor_dpi(monitor: HMONITOR) -> u32 {
 // 完成后简述：运动结束停帧计时，隐藏仍释放画布；位置不扫描应用/硬件，歌词/省电/三秒横幅兜底不变。
 
 // 编号：7：修改；主要修改内容：岛事件直接摆位、隐藏单次复核、异步诊断、自身 DPI 不反馈；修改目的：去除误隐藏与反复首显的卡顿；完成后简述：左右同批只移动、成功后更新命中区和缓存，通知激活不变。
+
+// 编号：8：修改；主要修改内容：独立几何/隐藏截止，双侧避让和相对层级修复，右侧图标切换最小化；修改目的：高展开完整显示且收回不二跳；完成后简述：通知点击仍仅走原激活链路。

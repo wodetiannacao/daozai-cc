@@ -90,3 +90,7 @@ MacDock v3.2.0 /81bf134，MIT、Copyright (c) 2026 爱运动的Cc；完整许可
 0.1.6 只读复核同版本 `src/island/DynamicIslandWindow.cpp` 的动画几何和 `src/dock/DockMusicPopupWindow.cpp` 的锚点定位/隐藏；本项目通过外部窗口事件观察第三方岛，并不拥有其动画时间线。未移植计时器、任务栏或岛实现。
 
 <!-- 编号：7：修改；主要修改内容：补记本轮参考；修改目的：保留 MIT 来源说明；完成后简述：许可证原文不变。 -->
+
+0.1.7 只读核对 MacDock `src/shell/Launcher.cpp` 的窗口最小化和激活；本项目以真实前台组成员执行最小化。另核对岛仔源码 `src/layered.rs`、`composition.rs`、`display_layout.rs`、`native.rs`、`main.rs`、`app.rs`、`system.rs`、`window_bounds.rs` 的窗口类、区域语义、全屏观测与裁剪交接。岛仔版权为 Copyright (c) 2026 小唐的Token and Daozai contributors（MIT）；未复制其实现、未打包或修改岛仔。MacDock 许可继续随包分发。
+
+<!-- 编号：8：修改；主要修改内容：补充本次实际核对的源码；修改目的：同步 0.1.7 的行为与验证边界；完成后简述：不改变通知激活与电源行为。 -->

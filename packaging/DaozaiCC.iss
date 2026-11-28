@@ -1,6 +1,6 @@
 ﻿; Inno Setup 6：普通用户安装，路径全部由编译参数/Windows 常量解析。
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.6"
+  #define MyAppVersion "0.1.7"
 #endif
 #ifndef SourceRoot
   #define SourceRoot "..\dist\payload"
@@ -75,3 +75,5 @@ end;
 { 编号：6：修改；主要修改内容：版本同步0.1.5；修改目的：交付本机反馈修复；完成后简述：默认EXE/Inno、原AppId及用户数据不变。 }
 
 { 编号：7：修改；主要修改内容：同步 0.1.6；修改目的：交付附属窗口跟随修复；完成后简述：安装 AppId 和用户配置位置不变。 }
+
+{ 编号：8：修改；主要修改内容：同步 0.1.7 版本；修改目的：交付跟随、显隐和应用图标修复；完成后简述：沿用原 AppId 和安装路径。 }

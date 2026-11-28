@@ -50,6 +50,46 @@ pub struct TailLayout {
     pub visible: usize,
     pub overflow: usize,
 }
+/// 保持完整命中区；优先岛外的顶部带，再考虑相邻上下行。只在岛占满可用屏幕时才允许叠放。
+/// sibling 是已摆好的入口，音乐条不得盖住它。候选数固定，不随屏幕像素数增长。
+fn outside(desired: Rect, island: Rect, work: Rect, sibling: Option<Rect>, gap: i32) -> Rect {
+    let r = clamp_to_work(desired, work);
+    if !r.intersects(island) && !sibling.is_some_and(|s| r.intersects(s)) {
+        return r;
+    }
+    let (mut best, mut score) = (r, (true, true, i64::MAX, i64::MAX));
+    let other = sibling.unwrap_or(island);
+    for y in [
+        r.y,
+        island.y - r.h - gap,
+        island.bottom() + gap,
+        other.y - r.h - gap,
+        other.bottom() + gap,
+    ] {
+        for x in [
+            r.x,
+            island.x - r.w - gap,
+            island.right() + gap,
+            other.x - r.w - gap,
+            other.right() + gap,
+            work.x,
+            work.right() - r.w,
+        ] {
+            let spot = clamp_to_work(Rect { x, y, ..r }, work);
+            let rank = (
+                sibling.is_some_and(|s| spot.intersects(s)),
+                spot.intersects(island),
+                i64::from((spot.y - r.y).abs()),
+                i64::from((spot.x - r.x).abs()),
+            );
+            if rank < score {
+                best = spot;
+                score = rank;
+            }
+        }
+    }
+    best
+}
 /// 先保留 30 DIP 圆点与必要的 +N；只减少图标，不移动岛或跨过屏幕边缘。
 pub fn tail(
     island: Rect,
@@ -81,24 +121,25 @@ pub fn tail(
             };
         if width <= available {
             return Some(TailLayout {
-                rect: Rect {
-                    x,
-                    y: y.clamp(work.y, (work.bottom() - h).max(work.y)),
-                    w: width,
-                    h,
-                },
+                rect: outside(Rect { x, y, w: width, h }, island, work, None, unit(3.)),
                 visible,
                 overflow,
             });
         }
         if visible == 0 {
             return Some(TailLayout {
-                rect: Rect {
-                    x,
-                    y,
-                    w: unit(30.),
-                    h,
-                },
+                rect: outside(
+                    Rect {
+                        x,
+                        y,
+                        w: unit(30.),
+                        h,
+                    },
+                    island,
+                    work,
+                    None,
+                    unit(3.),
+                ),
                 visible: 0,
                 overflow: 0,
             });
@@ -289,7 +330,13 @@ mod tests {
 // 完成后简述：必要时折叠图标，可能贴在岛右缘内侧；不移动岛或任务栏。
 
 /// 左侧音乐胶囊，MacDock 视觉适配，含三个常显按钮的 272×48 DIP；空间不足只缩短文字，不跨到屏幕其它边。
-pub fn music(island: Rect, work: Rect, dpi: u32, offset: (i32, i32)) -> Option<Rect> {
+pub fn music(
+    island: Rect,
+    work: Rect,
+    dpi: u32,
+    offset: (i32, i32),
+    tail: Option<Rect>,
+) -> Option<Rect> {
     if !island.intersects(work) {
         return None;
     }
@@ -301,13 +348,19 @@ pub fn music(island: Rect, work: Rect, dpi: u32, offset: (i32, i32)) -> Option<R
     }
     let w = (right - work.x).clamp(minimum, px(272., dpi)).min(work.w);
     let h = px(48., dpi);
-    Some(Rect {
-        x: (right - w).clamp(work.x, work.right() - w),
-        y: (island.y + px(15., dpi) - h / 2 + px(offset.1 as f32, dpi))
-            .clamp(work.y, (work.bottom() - h).max(work.y)),
-        w,
-        h,
-    })
+    Some(outside(
+        Rect {
+            x: right - w,
+            y: (island.y + px(15., dpi) - h / 2 + px(offset.1 as f32, dpi))
+                .clamp(work.y, (work.bottom() - h).max(work.y)),
+            w,
+            h,
+        },
+        island,
+        work,
+        tail,
+        gap,
+    ))
 }
 #[cfg(test)]
 mod follow_tests {
@@ -330,11 +383,12 @@ mod follow_tests {
         let b = tail(Rect { h: 300, ..r }, work, 144, 3, 5, (0, 0)).unwrap();
         assert_eq!(a.rect.y, b.rect.y);
         assert_eq!(a.rect.x, r.right() + px(3., 144));
-        let m = music(r, work, 144, (0, 0)).unwrap();
+        let m = music(r, work, 144, (0, 0), Some(a.rect)).unwrap();
         assert_eq!(m.right(), r.x - px(3., 144));
         assert_eq!(m.w, px(272., 144));
-        let at_edge = music(Rect { x: work.x + 5, ..r }, work, 144, (0, 0)).unwrap();
-        assert_eq!((at_edge.x, at_edge.w), (work.x, px(156., 144)));
+        let at_edge = music(Rect { x: work.x + 5, ..r }, work, 144, (0, 0), None).unwrap();
+        assert!(at_edge.x >= work.x + 5 + r.w);
+        assert_eq!(at_edge.w, px(156., 144));
     }
 }
 // 编号：4：修改
@@ -367,3 +421,53 @@ mod music_control_tests {
 // 完成后简述：空间不足压缩文字；放不下最小控制布局时不跳到别处。
 
 // 编号：6：修改；主要修改内容：左缘不足时最小内收保留三个按钮；修改目的：展开不隐藏音乐条；完成后简述：负坐标与混合 DPI 均按工作区计算。
+
+#[cfg(test)]
+mod tall_layout_tests {
+    use super::*;
+    #[test]
+    fn tall_and_edge_aligned_controls_fit_without_covering_each_other_or_island() {
+        for dpi in [96, 144, 192] {
+            let work = Rect {
+                x: -3000,
+                y: -50,
+                w: px(1500., dpi),
+                h: px(900., dpi),
+            };
+            for x in [5, 350, 810] {
+                let i = Rect {
+                    x: work.x + px(x as f32, dpi),
+                    y: work.y + px(35., dpi),
+                    w: px(680., dpi),
+                    h: px(700., dpi),
+                };
+                let t = tail(i, work, dpi, 3, 8, (0, 0)).unwrap().rect;
+                let m = music(i, work, dpi, (0, 0), Some(t)).unwrap();
+                for r in [t, m] {
+                    assert_eq!(r, clamp_to_work(r, work));
+                    assert!(!r.intersects(i));
+                    assert_eq!(r.y + r.h / 2, i.y + px(15., dpi));
+                }
+                assert!(!m.intersects(t));
+            }
+        }
+    }
+    #[test]
+    fn full_width_panel_uses_nearest_free_row_before_overlay() {
+        let work = Rect {
+            x: 0,
+            y: 0,
+            w: 1250,
+            h: 900,
+        };
+        let i = Rect { h: 590, ..work };
+        let t = tail(i, work, 96, 10, 12, (0, 0)).unwrap().rect;
+        let m = music(i, work, 96, (0, 0), Some(t)).unwrap();
+        assert!(!m.intersects(t));
+        for r in [m, t] {
+            assert_eq!(clamp_to_work(r, work), r);
+            assert!(r.y >= i.bottom());
+        }
+    }
+}
+// 编号：7：修改；主要修改内容：顶部带避让岛体和另一侧控件，无侧向净空才换行；修改目的：避免高展开把控件夹进岛内；完成后简述：覆盖负坐标、多 DPI 及双边退路。

@@ -5,7 +5,7 @@
 ## 安装包获取与安装
 
 1. 核对代码后推送，下载工作流 `Windows build and Setup` 的 `DaozaiCC-Windows-x64` artifact；或在 Windows 安装 Rust/MSVC Build Tools、Windows SDK、Inno Setup 6 后运行 `./packaging/Build-Setup.ps1`。
-2. 核对 `SHA256.txt`。主包 `DaozaiCC-Setup-0.1.6-x64.exe` 无需证书；可直接运行 `daozai-cc.exe`，分发时请一并保留许可证或使用便携 ZIP。
+2. 核对 `SHA256.txt`。主包 `DaozaiCC-Setup-0.1.7-x64.exe` 无需证书；可直接运行 `daozai-cc.exe`，分发时请一并保留许可证或使用便携 ZIP。
 3. 标准普通用户运行 Setup，应无提权要求，默认安装 `%LOCALAPPDATA%\Programs\DaozaiCC`。开始菜单有入口，桌面与自启任务默认未勾选；勾选后分别核对快捷方式与 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `DaozaiCC` 值，路径正确带引号。
 4. 退出后覆盖安装、改安装位置、再次取消自启任务，核对 Run 旧值删除。升级/卸载前先在设置退出；安装器的 Restart Manager 关闭提示不应变成强杀其他进程。
 5. Windows 设置中卸载，应移除安装文件、开始菜单/所选桌面快捷方式、自启及 `HKCU\Software\Classes\AppUserModelId\DaozaiCC`，保留 `%LOCALAPPDATA%\DaozaiCC` 用户配置。重新登录后不得残留自启。
@@ -123,7 +123,7 @@ Windows CI 增加合成数据库测试：含 WAL 的副本能读新行、64 位 
 
 <!-- 编号：6：修改；主要修改内容：新增0.1.5三项修复和D盘覆盖回归；修改目的：与Linux编译验证明确分开；完成后简述：真实激活、视觉和硬件仍需本机验收。 -->
 
-## 0.1.6 跟随回归
+## 0.1.6 跟随回归（历史时序）
 
 1. 退出旧进程，在原 D 盘目录覆盖安装 0.1.6，核对版本和原配置；无需重新固定应用或重新配置通知。
 2. 播放一首歌，保持岛静止至少一分钟，整个过程不点岛。分别点击右侧小点和左侧三个播放按钮；关闭设置/控制中心不应使两侧消失。
@@ -132,3 +132,17 @@ Windows CI 增加合成数据库测试：含 WAL 的副本能读新行、64 位 
 5. 点击一条 Grok Bot 通知，重复 0.1.5 已成功的跳转。跟随异常记下本机时间、显示器缩放和操作，查看设置列出的 `%LOCALAPPDATA%\DaozaiCC\logs\follow.log`（及 `follow.previous.log`）。正常移动可出现 `move/resize`，不应反复出现 `hide`/`show`；一次短暂 `pending-hide` 后可以回到 `visible` 或 `keep-last`。
 
 <!-- 编号：7：修改；主要修改内容：新增 0.1.6 跟随、点击、日志和 D 盘覆盖验收；修改目的：区分状态机验证与实机观感；完成后简述：本节需 Windows 执行。 -->
+
+## 0.1.7 本机回归
+
+| 操作 | 应观察到的结果 |
+|---|---|
+| 退出 0.1.6，在原 D 盘目录覆盖安装 `DaozaiCC-Setup-0.1.7-x64.exe` | 版本、原配置、固定项正确；日志仍位于 LocalAppData |
+| 播放音乐，打开较高/特殊面板；在常规屏、窄屏及负坐标高 DPI 副屏重复 | 三个音乐按钮和右入口完整可点。优先保持顶部对齐，空间不足折叠图标、缩文字或寻找岛外空位；不要露半截 |
+| 缓慢和快速地多次展开/收回，然后单独拖动整岛 | 展开不随预留画布先跳一次；稳定后两侧一次换位。纯平移无需等待，不重播淡入。静止后无帧定时器 |
+| 当前屏前台应用 F11 全屏、退出全屏，再切换全屏应用；试岛仔兼容分层和普通渲染 | 开启岛仔全屏隐藏时两侧随岛收起，重新出现无需点击。另一个显示器的全屏不应误触发隐藏；只关闭玻璃模糊底板不应收起 |
+| 点击后台/最小化应用、再次点击；同一应用开两个窗口，把非首个窗口置前再点 | 首次还原切换，前台成员单独最小化；固定但未运行仍启动。点击 Grok Bot 的通知只激活，不触发最小化 |
+
+如有异常，记下时间、显示器缩放、渲染模式，保留 `%LOCALAPPDATA%\DaozaiCC\logs\follow.log` 及 `follow.previous.log`。对比 `region_kind`、`layer`、`alpha`、`hard_hidden`、`pending-hide`/`pending-shape`、`z_repair` 和左右矩形。此清单是待验收项，不是 Windows 已通过记录。
+
+<!-- 编号：8：修改；主要修改内容：列出四项实机复验及日志字段；修改目的：同步 0.1.7 的行为与验证边界；完成后简述：不改变通知激活与电源行为。 -->

@@ -79,7 +79,7 @@ pub struct FollowVisibility {
 }
 impl FollowVisibility {
     /// 毫秒，单次截止复核；重复 HIDE 不会延后截止，任何非隐藏采样都撤销它。
-    const HIDE_GRACE_MS: u64 = 250;
+    const HIDE_GRACE_MS: u64 = 90;
     pub fn resolve(&mut self, now: u64, hidden: bool, body: Option<Rect>) -> Option<Rect> {
         if !hidden {
             self.hide_at = None;
@@ -131,7 +131,7 @@ mod visibility_tests {
             };
             assert_eq!(s.resolve(now, false, Some(r)), Some(r));
             assert_eq!(s.resolve(now + 1, true, None), Some(r));
-            assert_eq!(s.resolve(now + 240, false, None), Some(r));
+            assert_eq!(s.resolve(now + 60, false, None), Some(r));
             assert_eq!(s.hide_at_ms(), None);
         }
     }
@@ -140,7 +140,7 @@ mod visibility_tests {
         let mut s = FollowVisibility::default();
         s.resolve(0, false, Some(R));
         s.resolve(10, true, None);
-        assert_eq!(s.resolve(260, true, None), None);
+        assert_eq!(s.resolve(100, true, None), None);
         assert_eq!(s.resolve(9000, false, None), Some(R));
         assert_eq!(s.hide_at_ms(), None);
     }
@@ -148,11 +148,11 @@ mod visibility_tests {
     fn stable_hide_is_confirmed_once_then_show_is_immediate() {
         let mut s = FollowVisibility::default();
         s.resolve(0, false, Some(R));
-        for ms in [10, 60, 259] {
+        for ms in [10, 60, 99] {
             assert_eq!(s.resolve(ms, true, Some(R)), Some(R));
-            assert_eq!(s.hide_at_ms(), Some(260));
+            assert_eq!(s.hide_at_ms(), Some(100));
         }
-        assert_eq!(s.resolve(260, true, None), None);
+        assert_eq!(s.resolve(100, true, None), None);
         assert_eq!(s.resolve(300, true, Some(R)), None);
         assert_eq!(s.hide_at_ms(), None);
         assert_eq!(s.resolve(301, false, Some(R)), Some(R));
@@ -321,3 +321,185 @@ mod region_tests {
 // 主要修改内容：按持续隐藏证据而非几何缺失计时，新增静止、运动抖动和隐藏恢复测试。
 // 修改目的：不让可见的合成窗口因空帧反复释放附属窗口。
 // 完成后简述：显示立即、隐藏复核一次、没有运动帧定时器。
+
+/// 上游在兼容路径将输入窗 alpha 设为 1，像素由另一个 HWND 显示。
+/// NULLREGION 是已成功读取的空区；GetWindowRgn 的 ERROR/无自定义区不能算空区。
+pub fn render_hidden(
+    empty_region: bool,
+    zero_size: bool,
+    alpha: Option<u8>,
+    display: Option<bool>,
+) -> Option<&'static str> {
+    if display == Some(true) {
+        None
+    } else if empty_region {
+        Some("empty-region")
+    } else if zero_size {
+        Some("zero-size")
+    } else if alpha == Some(0) {
+        Some("alpha-zero")
+    } else if alpha == Some(1) && display == Some(false) {
+        Some("layer-hidden")
+    } else {
+        None
+    }
+}
+
+/// 可见区与 HWND 同尺寸、同位移才是纯拖动。仅 region 位移也可能是旧画布交接。
+pub fn translated_together(
+    old_frame: Rect,
+    new_frame: Rect,
+    old_body: Rect,
+    new_body: Rect,
+) -> bool {
+    let delta = |a: Rect, b: Rect| {
+        (
+            i64::from(b.x) - i64::from(a.x),
+            i64::from(b.y) - i64::from(a.y),
+        )
+    };
+    (old_frame.w, old_frame.h) == (new_frame.w, new_frame.h)
+        && (old_body.w, old_body.h) == (new_body.w, new_body.h)
+        && delta(old_frame, new_frame) == delta(old_body, new_body)
+}
+/// 上游增长时先换为预留画布，紧框在其自己的 160ms 稳定期后才可能到达。
+/// 首显/跨屏及拖动直接跟随；外形变化只在最后一个候选稳定后提交一次。
+#[derive(Default)]
+pub struct ShapeSettle {
+    pending: Option<(Rect, u64)>,
+}
+impl ShapeSettle {
+    pub const QUIET_MS: u64 = 210;
+    pub fn deadline(&self) -> Option<u64> {
+        self.pending.map(|(_, d)| d)
+    }
+    pub fn observe(
+        &mut self,
+        now: u64,
+        current: Option<Rect>,
+        sample: Option<Rect>,
+        immediate: bool,
+    ) -> Option<Rect> {
+        let (Some(old), Some(next)) = (current, sample) else {
+            self.pending = None;
+            return sample;
+        };
+        if immediate || old == next {
+            self.pending = None;
+            return Some(next);
+        }
+        match self.pending {
+            Some((candidate, at)) if candidate == next && now >= at => {
+                self.pending = None;
+                Some(next)
+            }
+            Some((candidate, _)) if candidate == next => Some(old),
+            _ => {
+                self.pending = Some((next, now.saturating_add(Self::QUIET_MS)));
+                Some(old)
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    #[test]
+    fn empty_region_and_hidden_layer_confirm_but_bridge_and_transient_frames_do_not_flash() {
+        let r = Rect {
+            x: 100,
+            y: 10,
+            w: 500,
+            h: 650,
+        };
+        let mut v = FollowVisibility::default();
+        assert_eq!(render_hidden(false, false, Some(1), None), None);
+        assert_eq!(render_hidden(true, false, Some(1), Some(true)), None);
+        for (i, reason) in [
+            render_hidden(true, false, None, None),
+            render_hidden(false, false, Some(1), Some(false)),
+            render_hidden(false, false, Some(0), None),
+            render_hidden(false, true, None, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(reason.is_some());
+            let t = i as u64 * 1000;
+            assert_eq!(v.resolve(t, false, Some(r)), Some(r));
+            assert_eq!(v.resolve(t + 1, true, None), Some(r));
+            assert_eq!(v.resolve(t + 65, false, Some(r)), Some(r));
+            assert_eq!(v.hide_at_ms(), None);
+            assert_eq!(v.resolve(t + 100, true, None), Some(r));
+            assert_eq!(v.resolve(t + 190, true, None), None);
+            assert_eq!(v.resolve(t + 191, false, Some(r)), Some(r));
+        }
+    }
+    #[test]
+    fn same_size_region_shift_inside_a_resizing_frame_is_not_a_drag() {
+        let r = Rect {
+            x: 300,
+            y: 0,
+            w: 220,
+            h: 45,
+        };
+        let shifted = Rect { x: 235, ..r };
+        let wider = Rect {
+            x: 235,
+            w: 650,
+            ..r
+        };
+        assert!(!translated_together(r, wider, r, shifted));
+        assert!(!translated_together(r, r, r, shifted));
+        let mut s = ShapeSettle::default();
+        assert_eq!(s.observe(0, Some(r), Some(shifted), false), Some(r));
+        assert_eq!(s.observe(80, Some(r), Some(r), false), Some(r));
+        assert!(s.deadline().is_none());
+    }
+    #[test]
+    fn expansion_and_contraction_publish_one_final_shape_including_late_crop() {
+        let small = Rect {
+            x: 400,
+            y: 8,
+            w: 200,
+            h: 40,
+        };
+        let large = Rect {
+            x: 180,
+            y: 8,
+            w: 640,
+            h: 600,
+        };
+        let reserve = Rect {
+            x: 10,
+            y: 8,
+            w: 980,
+            h: 720,
+        };
+        for (from, to) in [(small, large), (large, small)] {
+            let mut s = ShapeSettle::default();
+            for (ms, r) in [
+                (0, reserve),
+                (110, Rect { w: 930, ..reserve }),
+                (270, to),
+                (310, to),
+                (479, to),
+            ] {
+                assert_eq!(s.observe(ms, Some(from), Some(r), false), Some(from));
+            }
+            assert_eq!(s.observe(480, Some(from), Some(to), false), Some(to));
+            assert_eq!(s.deadline(), None);
+            let drag = Rect { x: to.x + 70, ..to };
+            assert_eq!(
+                s.observe(
+                    481,
+                    Some(to),
+                    Some(drag),
+                    translated_together(to, drag, to, drag)
+                ),
+                Some(drag)
+            );
+        }
+    }
+}
+// 编号：6：修改；主要修改内容：区分透明输入窗、真实显示层和持续空区；独立合并外形交接；修改目的：真隐藏快速收起，展开不闪、不把预留画布当终点；完成后简述：90ms 隐藏复核与 210ms 几何截止分离。

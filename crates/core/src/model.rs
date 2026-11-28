@@ -224,3 +224,46 @@ mod pin_tests {
 // 主要修改内容：固定顺序/离线占位、完整身份去重与 MRU 合并。
 // 修改目的：实现 3B，固定项不随激活重排，不按同名 EXE 错配。
 // 完成后简述：16 项固定与原运行上限共用图标模型，Linux 覆盖排序/去重。
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum IconClick {
+    Minimize(usize),
+    Activate(usize),
+}
+/// 输入按 MRU 排序；优先使用点击时的真实前台窗口，而非上次刷新时的 active 标记。
+pub fn icon_click(group: &[AppWindow], foreground: isize) -> Option<IconClick> {
+    if let Some(index) = group
+        .iter()
+        .position(|w| w.handle == foreground && !w.minimized)
+    {
+        Some(IconClick::Minimize(index))
+    } else if group.is_empty() {
+        None
+    } else {
+        Some(IconClick::Activate(0))
+    }
+}
+#[cfg(test)]
+mod click_tests {
+    use super::*;
+    #[test]
+    fn toggle_actual_foreground_member_or_restore_mru() {
+        let mut group = vec![
+            AppWindow {
+                handle: 1,
+                ..Default::default()
+            },
+            AppWindow {
+                handle: 2,
+                ..Default::default()
+            },
+        ];
+        assert_eq!(icon_click(&group, 1), Some(IconClick::Minimize(0)));
+        assert_eq!(icon_click(&group, 2), Some(IconClick::Minimize(1)));
+        assert_eq!(icon_click(&group, 3), Some(IconClick::Activate(0)));
+        group[0].minimized = true;
+        assert_eq!(icon_click(&group, 1), Some(IconClick::Activate(0)));
+        assert_eq!(icon_click(&[], 3), None);
+    }
+}
+// 编号：3：修改；主要修改内容：应用图标按实时前台成员决定最小化或还原 MRU；修改目的：支持二次点击；完成后简述：不改变通知激活顺序。
