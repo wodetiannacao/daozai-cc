@@ -1,10 +1,13 @@
 use crate::layout::Rect;
-/// 展开仍跟随；只剔除已经不可见/缩至退场尺寸/离开工作区的矩形。
-pub fn visible_rect(rect: Rect, work: Rect, dpi: u32) -> bool {
-    rect.w as i64 * 96 >= 16 * dpi.max(96) as i64
-        && rect.h as i64 * 96 >= 8 * dpi.max(96) as i64
-        && rect.intersects(work)
+/// 此门槛仅筛选可用于摆位的几何，不能单独证明窗口隐藏。
+pub fn usable_size(rect: Rect, dpi: u32) -> bool {
+    rect.w as i64 * 96 >= 16 * dpi.max(96) as i64 && rect.h as i64 * 96 >= 8 * dpi.max(96) as i64
 }
+#[cfg(test)]
+fn visible_rect(rect: Rect, work: Rect, dpi: u32) -> bool {
+    usable_size(rect, dpi) && rect.intersects(work)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,94 +70,92 @@ mod tests {
 // 修改目的：展开不隐藏，也不等待 400ms；仅岛整体不可见时隐藏尾巴。
 // 完成后简述：旧 compact_max_* 配置兼容保留但不再参与跟随。
 
-/// 可查询的 HIDE/CLOAK/最小化立即隐藏；空区域/alpha/微小矩形只是不确定帧。
-/// 静止后最多保留有效几何220ms；实际几何持续变化可续期，避免动画每帧销毁交换链。
+/// 缺少几何不等于隐藏。仅持续的窗口级隐藏证据可以结束一次显示。
 #[derive(Default)]
 pub struct FollowVisibility {
     last: Option<Rect>,
-    uncertain_since: Option<u64>,
+    shown: bool,
+    hide_at: Option<u64>,
 }
 impl FollowVisibility {
-    /// 实际几何仍变化时延长暂态保护；仅事件触发的短时采样调用，静止不续期。
-    pub fn motion(&mut self, now_ms: u64) {
-        if self.last.is_some() && self.uncertain_since.is_some() {
-            self.uncertain_since = Some(now_ms);
+    /// 毫秒，单次截止复核；重复 HIDE 不会延后截止，任何非隐藏采样都撤销它。
+    const HIDE_GRACE_MS: u64 = 250;
+    pub fn resolve(&mut self, now: u64, hidden: bool, body: Option<Rect>) -> Option<Rect> {
+        if !hidden {
+            self.hide_at = None;
+            self.last = body.or(self.last);
+            self.shown = self.last.is_some();
+        } else if self.shown {
+            let deadline = self
+                .hide_at
+                .get_or_insert_with(|| now.saturating_add(Self::HIDE_GRACE_MS));
+            if now >= *deadline {
+                self.shown = false;
+                self.hide_at = None;
+            }
         }
+        if self.shown { self.last } else { None }
     }
-    pub fn resolve(&mut self, now_ms: u64, hard_hidden: bool, body: Option<Rect>) -> Option<Rect> {
-        if hard_hidden {
-            self.last = None;
-            self.uncertain_since = None;
-            return None;
-        }
-        if let Some(body) = body {
-            self.last = Some(body);
-            self.uncertain_since = None;
-            return Some(body);
-        }
-        let since = *self.uncertain_since.get_or_insert(now_ms);
-        if now_ms.saturating_sub(since) < 220 {
-            self.last
-        } else {
-            self.last = None;
-            None
-        }
-    }
-    pub fn retry_ms(&self, now_ms: u64) -> Option<u64> {
-        self.uncertain_since
-            .filter(|_| self.last.is_some())
-            .map(|since| 220u64.saturating_sub(now_ms.saturating_sub(since)))
+    pub fn hide_at_ms(&self) -> Option<u64> {
+        self.hide_at
     }
 }
 #[cfg(test)]
-mod animation_tests {
+mod visibility_tests {
     use super::*;
+    const R: Rect = Rect {
+        x: 220,
+        y: 4,
+        w: 250,
+        h: 48,
+    };
     #[test]
-    fn continuous_expansion_and_temporary_invalid_frames_keep_resources_visible() {
-        let mut state = FollowVisibility::default();
-        for (ms, width) in [(0, 200), (16, 240), (32, 300), (64, 500), (120, 200)] {
-            let rect = Rect {
-                x: 400,
-                y: 0,
-                w: width,
-                h: 48,
+    fn visible_without_geometry_never_expires_or_arms_a_timer() {
+        let mut s = FollowVisibility::default();
+        assert_eq!(s.resolve(0, false, None), None);
+        assert_eq!(s.resolve(1, false, Some(R)), Some(R));
+        for ms in [16, 220, 250, 5000, 30000, 86400000] {
+            assert_eq!(s.resolve(ms, false, None), Some(R));
+            assert_eq!(s.hide_at_ms(), None);
+        }
+    }
+    #[test]
+    fn expanding_moving_and_transient_cloak_never_toggle_visibility() {
+        let mut s = FollowVisibility::default();
+        for i in 0..180 {
+            let now = i as u64 * 300;
+            let r = Rect {
+                x: R.x - i,
+                w: R.w + i,
+                ..R
             };
-            assert_eq!(state.resolve(ms, false, Some(rect)), Some(rect));
-            assert_eq!(state.resolve(ms + 1, false, None), Some(rect));
+            assert_eq!(s.resolve(now, false, Some(r)), Some(r));
+            assert_eq!(s.resolve(now + 1, true, None), Some(r));
+            assert_eq!(s.resolve(now + 240, false, None), Some(r));
+            assert_eq!(s.hide_at_ms(), None);
         }
-        assert!(state.resolve(200, false, None).is_some());
-        assert_eq!(state.retry_ms(200), Some(141));
-        assert_eq!(state.resolve(341, false, None), None);
     }
     #[test]
-    fn invalid_region_during_long_motion_keeps_last_body_until_motion_stops() {
-        let mut state = FollowVisibility::default();
-        let rect = Rect {
-            x: 400,
-            y: 0,
-            w: 200,
-            h: 40,
-        };
-        state.resolve(0, false, Some(rect));
-        for ms in (16..1000).step_by(16) {
-            state.motion(ms);
-            assert_eq!(state.resolve(ms, false, None), Some(rect));
-        }
-        assert_eq!(state.resolve(1220, false, None), None);
-        assert_eq!(state.retry_ms(1220), None);
+    fn same_window_show_before_geometry_recovers_uses_its_last_anchor() {
+        let mut s = FollowVisibility::default();
+        s.resolve(0, false, Some(R));
+        s.resolve(10, true, None);
+        assert_eq!(s.resolve(260, true, None), None);
+        assert_eq!(s.resolve(9000, false, None), Some(R));
+        assert_eq!(s.hide_at_ms(), None);
     }
     #[test]
-    fn true_hide_is_immediate_and_show_does_not_wait() {
-        let mut state = FollowVisibility::default();
-        let rect = Rect {
-            x: 400,
-            y: 0,
-            w: 200,
-            h: 40,
-        };
-        state.resolve(0, false, Some(rect));
-        assert_eq!(state.resolve(1, true, Some(rect)), None);
-        assert_eq!(state.resolve(2, false, Some(rect)), Some(rect));
+    fn stable_hide_is_confirmed_once_then_show_is_immediate() {
+        let mut s = FollowVisibility::default();
+        s.resolve(0, false, Some(R));
+        for ms in [10, 60, 259] {
+            assert_eq!(s.resolve(ms, true, Some(R)), Some(R));
+            assert_eq!(s.hide_at_ms(), Some(260));
+        }
+        assert_eq!(s.resolve(260, true, None), None);
+        assert_eq!(s.resolve(300, true, Some(R)), None);
+        assert_eq!(s.hide_at_ms(), None);
+        assert_eq!(s.resolve(301, false, Some(R)), Some(R));
     }
 }
 // 编号：3：修改
@@ -168,6 +169,34 @@ pub struct RegionBounds {
     margins: Option<[f32; 4]>,
 }
 impl RegionBounds {
+    /// 只在窗口级证据允许摆位时调用。region 不可用时保持已知 DIP 留白或使用 HWND；
+    /// 所有来源过小则返回 None，由可见性状态机保留上一次位置（含原显示器）。
+    pub fn anchor(
+        &mut self,
+        actual: Option<Rect>,
+        region: Option<Rect>,
+        dpi: u32,
+        insets: [u32; 4],
+        work: Rect,
+    ) -> Option<Rect> {
+        let raw = actual.filter(|r| usable_size(*r, dpi))?;
+        let mut r = self
+            .body(raw, region.filter(|r| usable_size(*r, dpi)), dpi)
+            .filter(|r| usable_size(*r, dpi))
+            .unwrap_or(raw);
+        let [left, top, right, bottom] = insets.map(|v| crate::layout::px(v as f32, dpi));
+        r.x += left;
+        r.y += top;
+        r.w -= left + right;
+        r.h -= top + bottom;
+        usable_size(r, dpi).then(|| {
+            if r.intersects(work) {
+                r
+            } else {
+                crate::layout::clamp_to_work(r, work)
+            }
+        })
+    }
     pub fn body(&mut self, actual: Rect, region: Option<Rect>, dpi: u32) -> Option<Rect> {
         let scale = dpi.max(96) as f32 / 96.;
         if let Some(r) = region.filter(|r| {
@@ -202,6 +231,36 @@ impl RegionBounds {
 #[cfg(test)]
 mod region_tests {
     use super::*;
+    #[test]
+    fn visible_layered_window_needs_neither_valid_region_nor_compositor_metadata() {
+        let mut bounds = RegionBounds::default();
+        let mut state = FollowVisibility::default();
+        let screen = Rect {
+            x: -1920,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        let raw = Rect {
+            x: -600,
+            y: 6,
+            w: 280,
+            h: 48,
+        };
+        let valid = bounds.anchor(Some(raw), None, 96, [0; 4], screen);
+        assert_eq!(valid, Some(raw));
+        assert_eq!(state.resolve(0, false, valid), valid);
+        let tiny = Rect { w: 1, h: 1, ..raw };
+        for (ms, actual, region) in [
+            (50, Some(tiny), Some(tiny)),
+            (6000, None, None),
+            (30000, Some(raw), Some(tiny)),
+        ] {
+            let body = bounds.anchor(actual, region, 96, [0; 4], screen);
+            assert_eq!(state.resolve(ms, false, body), valid);
+            assert_eq!(state.hide_at_ms(), None);
+        }
+    }
     #[test]
     fn temporary_region_removal_keeps_visible_margins_while_width_follows_immediately() {
         let mut bounds = RegionBounds::default();
@@ -257,3 +316,8 @@ mod region_tests {
 // 主要修改内容：区域边界暂失时缓存DIP留白并随实际矩形立即移动/缩放。
 // 修改目的：避免region与整个透明HWND边界切换造成横跳。
 // 完成后简述：更换目标重置缓存；没有区域历史时仍以实际HWND为基准。
+
+// 编号：5：修改
+// 主要修改内容：按持续隐藏证据而非几何缺失计时，新增静止、运动抖动和隐藏恢复测试。
+// 修改目的：不让可见的合成窗口因空帧反复释放附属窗口。
+// 完成后简述：显示立即、隐藏复核一次、没有运动帧定时器。

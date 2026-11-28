@@ -215,6 +215,12 @@ unsafe extern "system" fn event(
     {
         return;
     }
+    // 即使未来增加没有 SKIPOWNPROCESS 的订阅，也不能把自己的布局送回跟随。
+    let mut source_pid = 0;
+    GetWindowThreadProcessId(window, Some(&mut source_pid));
+    if source_pid == GetCurrentProcessId() {
+        return;
+    }
     if !matches!(
         event,
         EVENT_SYSTEM_FOREGROUND
@@ -320,34 +326,6 @@ pub fn work_area(window: Option<HWND>) -> (Rect, HMONITOR) {
         }
     }
 }
-pub fn visible(window: HWND) -> bool {
-    unsafe {
-        if !IsWindow(Some(window)).as_bool()
-            || !IsWindowVisible(window).as_bool()
-            || IsIconic(window).as_bool()
-        {
-            return false;
-        }
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
-        if cloaked != 0 {
-            return false;
-        }
-        let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
-        if ex & WS_EX_LAYERED.0 != 0 {
-            let mut alpha = 255u8;
-            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-            if GetLayeredWindowAttributes(window, None, Some(&mut alpha), Some(&mut flags)).is_ok()
-                && flags.0 & LWA_ALPHA.0 != 0
-                && alpha == 0
-            {
-                return false;
-            }
-        }
-        let mut raw = RECT::default();
-        GetWindowRect(window, &mut raw).is_ok() && rect(raw).intersects(work_area(Some(window)).0)
-    }
-}
 /// HWND 坐标始终是锚点基准；DWM 仅诊断，避免动画中切换坐标源。
 #[derive(Debug, Clone)]
 pub struct IslandAnchor {
@@ -358,28 +336,39 @@ pub struct IslandAnchor {
     pub region: Option<Rect>,
     pub dpi: u32,
     pub monitor: isize,
-    pub visible: bool,
-    pub hard_hidden: bool,
+    pub work: Rect,
+    pub hidden: Option<&'static str>,
+    pub ws_visible: bool,
+    pub iconic: bool,
+    pub cloak: Option<u32>,
+    pub alpha: Option<u8>,
+    pub region_kind: i32,
+    pub topmost: bool,
     pub body: Option<Rect>,
 }
 impl IslandAnchor {
     pub fn diagnostic(&self) -> String {
         format!(
-            "island hwnd={:x} pid={} actual={:?} dwm={:?} region={:?} body={:?} dpi={} monitor={:x} visible={} hard_hidden={}",
+            "hwnd={:x} pid={} visible={} iconic={} cloak={:?} alpha={:?} hard_hidden={:?} actual={:?} dwm={:?} region_kind={} region={:?} body={:?} work={:?} monitor={:x} dpi={}",
             self.hwnd,
             self.pid,
+            self.ws_visible,
+            self.iconic,
+            self.cloak,
+            self.alpha,
+            self.hidden,
             self.actual,
             self.dwm,
+            self.region_kind,
             self.region,
             self.body,
-            self.dpi,
+            self.work,
             self.monitor,
-            self.visible,
-            self.hard_hidden
+            self.dpi
         )
     }
 }
-pub fn island_anchor(window: HWND, config: &Island) -> IslandAnchor {
+pub fn island_anchor(window: HWND) -> IslandAnchor {
     unsafe {
         let mut pid = 0;
         GetWindowThreadProcessId(window, Some(&mut pid));
@@ -421,28 +410,38 @@ pub fn island_anchor(window: HWND, config: &Island) -> IslandAnchor {
             }
         });
         let work = work_area(Some(window));
-        // 确认的整体隐藏立即处理；alpha/空区域/退场微尺寸留给短时可见性保护。
-        let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
-        let hard_hidden = !IsWindow(Some(window)).as_bool()
-            || !IsWindowVisible(window).as_bool()
-            || IsIconic(window).as_bool()
-            || cloaked != 0
-            || actual.is_some_and(|r| r.w > 0 && r.h > 0 && !r.intersects(work.0));
-        let visible = visible(window)
-            && kind != NULLREGION
-            && actual.is_some_and(|r| daozai_cc_core::island::visible_rect(r, work.0, dpi));
-        let body = if visible {
-            region.or(actual).and_then(|mut r| {
-                let inset = config
-                    .insets
-                    .map(|v| daozai_cc_core::layout::px(v as f32, dpi));
-                r.x += inset[0];
-                r.y += inset[1];
-                r.w -= inset[0] + inset[2];
-                r.h -= inset[1] + inset[3];
-                (r.w > 0 && r.h > 0 && r.intersects(work.0)).then_some(r)
+        let mut cloak = 0u32;
+        let cloak = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloak as *mut _ as _, 4)
+            .ok()
+            .map(|()| cloak);
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+        let alpha = (style & WS_EX_LAYERED.0 != 0)
+            .then(|| {
+                let mut a = 255;
+                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                (GetLayeredWindowAttributes(window, None, Some(&mut a), Some(&mut flags)).is_ok()
+                    && flags.0 & LWA_ALPHA.0 != 0)
+                    .then_some(a)
             })
+            .flatten();
+        let ws_visible = IsWindowVisible(window).as_bool();
+        let iconic = IsIconic(window).as_bool();
+        let hidden = if pid == 0 || !IsWindow(Some(window)).as_bool() {
+            Some("gone")
+        } else if !ws_visible {
+            Some("WS_VISIBLE=0")
+        } else if iconic {
+            Some("minimized")
+        } else if cloak.is_some_and(|v| v != 0) {
+            Some("cloaked")
+        }
+        // 极小退场帧的位置不足以确定整窗出屏。多屏以实际相交的显示器为准；
+        // rcWork 仅用于摆放，不因可见岛位于工作区外的保留带而判隐藏。
+        else if actual.is_some_and(|r| {
+            daozai_cc_core::island::usable_size(r, dpi)
+                && MonitorFromRect(&raw, MONITOR_DEFAULTTONULL).is_invalid()
+        }) {
+            Some("off-screen")
         } else {
             None
         };
@@ -454,9 +453,15 @@ pub fn island_anchor(window: HWND, config: &Island) -> IslandAnchor {
             region,
             dpi,
             monitor: work.1.0 as isize,
-            visible,
-            hard_hidden,
-            body,
+            work: work.0,
+            hidden,
+            ws_visible,
+            iconic,
+            cloak,
+            alpha,
+            region_kind: kind.0,
+            topmost: style & WS_EX_TOPMOST.0 != 0,
+            body: None,
         }
     }
 }
@@ -477,7 +482,6 @@ pub struct IslandMatch {
     pub candidates: Vec<isize>,
     pub selected: Option<isize>,
     pub anchor: Option<IslandAnchor>,
-    pub rect: Option<Rect>,
     pub error: Option<String>,
 }
 pub fn find_island(config: &Island, previous: Option<isize>) -> IslandMatch {
@@ -521,13 +525,32 @@ pub fn find_island(config: &Island, previous: Option<isize>) -> IslandMatch {
     } else {
         None
     };
-    let anchor = selected.map(|h| island_anchor(hwnd(h), config));
-    let r = anchor.as_ref().and_then(|a| a.body);
+    let mut anchor = selected.map(|h| island_anchor(hwnd(h)));
+    // 部分应用交替显示同名顶层窗。仅接续已确认进程中唯一可见、同名且通过进程提示的替身。
+    // 多个可见候选仍保留原选择，不按 Z 序猜测。
+    if let Some(old) = anchor.as_ref().filter(|a| a.hidden.is_some() && a.pid != 0) {
+        let mut visible = search
+            .found
+            .iter()
+            .filter(|raw| **raw != old.hwnd)
+            .map(|raw| island_anchor(hwnd(*raw)))
+            .filter(|a| {
+                a.pid == old.pid
+                    && a.hidden.is_none()
+                    && a.actual
+                        .is_some_and(|r| daozai_cc_core::island::usable_size(r, a.dpi))
+            });
+        if let Some(next) = visible.next()
+            && visible.next().is_none()
+        {
+            anchor = Some(next);
+        }
+    }
+    let selected = anchor.as_ref().map(|a| a.hwnd);
     IslandMatch {
         candidates: search.found,
         selected,
         anchor,
-        rect: r,
         error,
     }
 }
@@ -794,3 +817,5 @@ pub fn activate_detailed(window: &AppWindow, mut log: impl FnMut(&str)) -> bool 
 // 主要修改内容：岛真实隐藏与暂态几何分离；前台激活增加恢复/授权/附加/置顶顺序和诊断回调。
 // 修改目的：避免展开过渡帧销毁画布，兼容通知点击的前台限制。
 // 完成后简述：线程附加RAII解绑，只激活经PID核对的应用窗口；不触及任务栏。
+
+// 编号：5：修改；主要修改内容：单次采集窗口可见证据和几何、过滤自身 PID；修改目的：把合成信号与真正隐藏分开；完成后简述：DWM 边框和分层 alpha 只供诊断，不作为隐藏依据。

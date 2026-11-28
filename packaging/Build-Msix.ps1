@@ -1,7 +1,7 @@
 # 旧版可选路径，不是默认交付；推荐 Build-Setup.ps1。
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version = '0.1.5.0',
+    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version = '0.1.6.0',
     [string]$Publisher = 'CN=DaozaiCC Development',
     [switch]$SignTest,
     [string]$CertificatePath,
@@ -110,3 +110,5 @@ try {
 # 编号：5：修改；主要修改内容：版本同步0.1.4；修改目的：交付已确认方案；完成后简述：普通EXE/Inno及原安装标识不变。
 
 # 编号：6：修改；主要修改内容：版本同步0.1.5；修改目的：交付本机反馈修复；完成后简述：默认EXE/Inno、原AppId及用户数据不变。
+
+# 编号：7：修改；主要修改内容：同步 0.1.6；修改目的：交付附属窗口跟随修复；完成后简述：安装 AppId 和用户配置位置不变。

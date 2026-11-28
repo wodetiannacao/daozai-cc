@@ -5,7 +5,7 @@
          xmlns:uap7="http://schemas.microsoft.com/appx/manifest/uap/windows10/7"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
          IgnorableNamespaces="uap uap3 uap7 rescap">
-  <Identity Name="DaozaiCC" Publisher="CN=DaozaiCC Development" Version="0.1.5.0" ProcessorArchitecture="x64" />
+  <Identity Name="DaozaiCC" Publisher="CN=DaozaiCC Development" Version="0.1.6.0" ProcessorArchitecture="x64" />
   <Properties>
     <DisplayName>岛仔控制中心</DisplayName><PublisherDisplayName>DaozaiCC</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
@@ -37,3 +37,5 @@
 <!-- 编号：5：修改；主要修改内容：版本同步0.1.4；修改目的：交付已确认方案；完成后简述：普通EXE/Inno及原安装标识不变。 -->
 
 <!-- 编号：6：修改；主要修改内容：版本同步0.1.5；修改目的：交付本机反馈修复；完成后简述：默认EXE/Inno、原AppId及用户数据不变。 -->
+
+<!-- 编号：7：修改；主要修改内容：同步 0.1.6；修改目的：交付附属窗口跟随修复；完成后简述：安装 AppId 和用户配置位置不变。 -->

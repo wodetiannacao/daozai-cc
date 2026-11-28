@@ -436,6 +436,10 @@ impl Glass {
     }
     /// 一次性合成动画；系统合成器完成后停在最终帧，没有应用帧计时器。
     pub fn appear(&self, compositor: &Compositor) {
+        // 贴靠窗口需要在确认重新显示后立刻可见可点，不重播淡入。
+        if self.style.pad == 0. {
+            return;
+        }
         let mut animate = TRUE;
         unsafe {
             let _ = SystemParametersInfoW(
@@ -513,3 +517,5 @@ fn transparency_enabled() -> bool {
 // 主要修改内容：音乐胶囊/控台的MacDock圆角、背景和阴影参数。
 // 修改目的：212DIP胶囊与328×188控台共用透明玻璃。
 // 完成后简述：无单独持续合成循环，隐藏由Surface释放。
+
+// 编号：4：修改；主要修改内容：无阴影边距的贴靠窗口跳过首显透明动画；修改目的：恢复后立即可见；完成后简述：面板、通知和控台仍使用原过渡。

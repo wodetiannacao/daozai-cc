@@ -2,7 +2,7 @@
 
 为「岛仔」灵动岛配套的 Windows 11 独立控制中心小程序。不修改岛仔本身。
 
-当前版本 **0.1.5**，通知激活、同步跟随与音乐条按钮修复见 [0.1.5 实现说明](docs/V015-FIXES.md)。
+当前版本 **0.1.6**。岛保持可见时，右侧入口与有媒体的左条保留在屏幕上；窗口事件直接更新位置，持续隐藏约 250 毫秒后才收起。复现步骤和日志见 [Windows 验收](docs/WINDOWS-ACCEPTANCE.md#016-跟随回归)。
 
 ## 已实现的功能
 
@@ -43,7 +43,7 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK
 # ./packaging/Build-Setup.ps1 -IsccPath '路径\ISCC.exe'
 ```
 
-安装与通知细节见 [安装与通知说明](docs/SETUP-NOTIFICATIONS.md)。版本 **0.1.5**，生成 `dist/DaozaiCC-Setup-0.1.5-x64.exe`、`dist/daozai-cc.exe`、便携 ZIP、`SHA256.txt` 和依赖许可证。Setup 使用 `PrivilegesRequired=lowest`，默认安装到 `%LOCALAPPDATA%\Programs\DaozaiCC`，创建开始菜单快捷方式；桌面快捷方式和开机自启均可选，默认不勾。自启仅写 HKCU Run 项，卸载清理安装文件、快捷方式、自启和自有 AUMID 项，保留用户配置。无需证书和包身份；普通 EXE 直接运行也可工作。
+安装与通知细节见 [安装与通知说明](docs/SETUP-NOTIFICATIONS.md)。版本 **0.1.6**，生成 `dist/DaozaiCC-Setup-0.1.6-x64.exe`、`dist/daozai-cc.exe`、便携 ZIP、`SHA256.txt` 和依赖许可证。Setup 使用 `PrivilegesRequired=lowest`，默认安装到 `%LOCALAPPDATA%\Programs\DaozaiCC`，创建开始菜单快捷方式；桌面快捷方式和开机自启均可选，默认不勾。自启仅写 HKCU Run 项，卸载清理安装文件、快捷方式、自启和自有 AUMID 项，保留用户配置。无需证书和包身份；普通 EXE 直接运行也可工作。
 
 工作流 [.github/workflows/build.yml](.github/workflows/build.yml) 使用 `windows-latest`，通过 Chocolatey 安装 Inno Setup、执行 Windows 测试及构建；主产物为 Setup.exe，artifact 名 `DaozaiCC-Windows-x64`，同时含 EXE、便携包、校验值和许可证。仅上传 artifact，不创建 Release、不修改计费或远程设置。本次 Linux 未生成安装器、未运行 Windows UI。
 
@@ -101,6 +101,8 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK
 
 <!-- 编号：6：修改；主要修改内容：同步0.1.4、默认联网歌词与隐私、固定应用、亮度目标、通知点击和永久时长；修改目的：说明实际交付和实机边界；完成后简述：本地检查不是Windows运行验收。 -->
 
-0.1.5 通知点击先尝试唯一运行窗口，再走注册应用/AppsFolder/Explorer/已验证EXE兜底；失败卡片保留。点击诊断：`%LOCALAPPDATA%\DaozaiCC\logs\notice-activate.log`（有界轮转、不含通知正文）。展开/收回时左右窗口同批移动，短时16ms跟随在运动结束后停止，空闲不挂帧循环。真实Windows行为按专项文档验收。
+0.1.5 通知点击先尝试唯一运行窗口，再走注册应用/AppsFolder/Explorer/已验证EXE兜底；失败卡片保留。点击诊断：`%LOCALAPPDATA%\DaozaiCC\logs\notice-activate.log`（有界轮转、不含通知正文）。0.1.6 展开/收回只响应位置事件，不再启动 16ms 帧定时器。跟随日志在 `%LOCALAPPDATA%\DaozaiCC\logs\follow.log`。真实Windows行为按专项文档验收。
 
 <!-- 编号：7：修改；主要修改内容：同步0.1.5、通知日志与272DIP直接控制胶囊；修改目的：交付本机反馈修复；完成后简述：保留原产品方案及实机限制。 -->
+
+<!-- 编号：8：修改；主要修改内容：同步 0.1.6 安装包、跟随行为和日志入口；修改目的：便于覆盖安装与验证；完成后简述：通知激活沿用 0.1.5。 -->

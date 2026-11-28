@@ -295,13 +295,14 @@ pub fn music(island: Rect, work: Rect, dpi: u32, offset: (i32, i32)) -> Option<R
     }
     let gap = px(3., dpi);
     let right = island.x - gap + px(offset.0 as f32, dpi);
-    let w = px(272., dpi).min(right - work.x);
-    if w < px(156., dpi) {
+    let minimum = px(156., dpi);
+    if work.w < minimum {
         return None;
     }
+    let w = (right - work.x).clamp(minimum, px(272., dpi)).min(work.w);
     let h = px(48., dpi);
     Some(Rect {
-        x: right - w,
+        x: (right - w).clamp(work.x, work.right() - w),
         y: (island.y + px(15., dpi) - h / 2 + px(offset.1 as f32, dpi))
             .clamp(work.y, (work.bottom() - h).max(work.y)),
         w,
@@ -332,6 +333,8 @@ mod follow_tests {
         let m = music(r, work, 144, (0, 0)).unwrap();
         assert_eq!(m.right(), r.x - px(3., 144));
         assert_eq!(m.w, px(272., 144));
+        let at_edge = music(Rect { x: work.x + 5, ..r }, work, 144, (0, 0)).unwrap();
+        assert_eq!((at_edge.x, at_edge.w), (work.x, px(156., 144)));
     }
 }
 // 编号：4：修改
@@ -362,3 +365,5 @@ mod music_control_tests {
 // 主要修改内容：272×48音乐胶囊，右侧三个常显大命中区，最小156DIP保证控制优先。
 // 修改目的：无需悬停控台即可前后切歌/播放暂停，保持玻璃圆角与封面样式。
 // 完成后简述：空间不足压缩文字；放不下最小控制布局时不跳到别处。
+
+// 编号：6：修改；主要修改内容：左缘不足时最小内收保留三个按钮；修改目的：展开不隐藏音乐条；完成后简述：负坐标与混合 DPI 均按工作区计算。

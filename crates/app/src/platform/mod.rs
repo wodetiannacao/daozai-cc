@@ -4,6 +4,7 @@ mod app_launch;
 mod desktop;
 mod device_lists;
 mod display;
+mod follow_log;
 mod glass;
 mod graphics;
 mod icons;
@@ -52,3 +53,5 @@ pub use util::fatal;
 // 主要修改内容：接入共享媒体、歌词、应用激活与显示拓扑模块。
 // 修改目的：实现已确认 0.1.4 范围。
 // 完成后简述：平台调用继续隔离。
+
+// 编号：7：修改；主要修改内容：注册有界跟随日志；修改目的：隔离诊断 IO；完成后简述：仅 Windows 后端使用。

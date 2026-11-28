@@ -1,13 +1,13 @@
-# 0.1.5：普通 EXE、Inno Setup 与无身份通知
+# 0.1.6：普通 EXE、Inno Setup 与无身份通知
 
 用户已确认本轮变更 1A/2A：不再以 MSIX/证书作为默认安装及通知前提，允许读取通知库快照。此前文档中“禁止通知数据库”“需要 MSIX”是旧版本历史，本页与 README 的当前行为优先。3A 省电真实状态及设置入口、功能取舍、玻璃样式、亮度去抖、岛展开现在仍显示，整体隐藏才跟随隐藏，详见 V013-FEEDBACK.md。
 
 ## 安装与发布
 
-- Rust 版本 0.1.5，Setup 版本 0.1.5，EXE 清单数值版本 0.1.5.0。主脚本 `packaging/Build-Setup.ps1`：Windows 构建带图标和 asInvoker/DPI manifest 的 EXE，静态 CRT，收集项目/MacDock/Cargo 许可，调用 Inno Setup 6 的 ISCC。
+- Rust 版本 0.1.6，Setup 版本 0.1.6，EXE 清单数值版本 0.1.6.0。主脚本 `packaging/Build-Setup.ps1`：Windows 构建带图标和 asInvoker/DPI manifest 的 EXE，静态 CRT，收集项目/MacDock/Cargo 许可，调用 Inno Setup 6 的 ISCC。
 - `packaging/DaozaiCC.iss` 使用固定自有 AppId、`PrivilegesRequired=lowest`，默认 `{localappdata}\Programs\DaozaiCC`；用户开始菜单快捷方式始终创建。桌面/自启均为默认不勾的附加任务，每次安装需按意愿选择。HKCU Run 的命令路径带引号，取消选项移除旧值；卸载清安装文件、快捷方式、Run 和自有 AUMID 注册，不清用户 TOML。
 - 自启仅用户级；不安装服务、不提权、不操作任务栏。运行中升级/卸载请先从设置退出，Inno 的 Restart Manager 可提示关闭占用文件的程序；不移植 MacDock 自定义安装器的进程强杀。
-- 默认产物 `dist/DaozaiCC-Setup-0.1.5-x64.exe`、`dist/daozai-cc.exe`、`dist/DaozaiCC-0.1.5-x64-portable.zip`、`SHA256.txt` 和 `licenses/`。便携 ZIP 包含全部许可证；分发裸 EXE 时应同时分发许可文件。
+- 默认产物 `dist/DaozaiCC-Setup-0.1.6-x64.exe`、`dist/daozai-cc.exe`、`dist/DaozaiCC-0.1.6-x64-portable.zip`、`SHA256.txt` 和 `licenses/`。便携 ZIP 包含全部许可证；分发裸 EXE 时应同时分发许可文件。
 - CI `windows-latest` 执行 `choco install innosetup --yes --no-progress`、Windows 全目标测试和脚本，上传 artifact；Linux 作纯逻辑测试与 Windows 类型/Clippy 检查。不签名、不创建证书、不自动安装、不发 Release、不修改计费。无签名可能触发 SmartScreen/企业策略，这不等于需要信任自签证书。
 - 旧 MSIX 工具保留为非默认调试路径；Setup 不自动卸载旧包或读迁移旧包数据。旧用户应退出、备份配置、在系统设置卸载旧包，再安装和迁移 TOML。
 
@@ -55,8 +55,12 @@ UI 的 5 秒维护、30 秒发现、可见面板 2 秒/硬件 10 秒、按需一
 
 ## 0.1.5 点击诊断与覆盖安装
 
-使用同一AppId与原D盘安装目录覆盖，配置/日志仍在Known Folder用户数据下，不写安装盘。主产物 `dist/DaozaiCC-Setup-0.1.5-x64.exe`；现有windows-latest工作流无需修改，用户推送后构建/上传Setup、EXE、SHA256与许可证。本轮Linux不生成Setup。
+使用同一AppId与原D盘安装目录覆盖，配置/日志仍在Known Folder用户数据下，不写安装盘。主产物 `dist/DaozaiCC-Setup-0.1.6-x64.exe`；现有windows-latest工作流无需修改，用户推送后构建/上传Setup、EXE、SHA256与许可证。本轮Linux不生成Setup。
 
 点击卡片先枚举当前运行窗口并尝试激活，再桥接AppsFolder注册身份，失败继续全部安全兜底。详细结果在 `%LOCALAPPDATA%\DaozaiCC\logs\notice-activate.log`，当前/上一份各至多约256KiB，设置状态区显示完整路径。原toast-hide.log及3秒未首绘恢复原生横幅机制保持。见 [0.1.5 专项说明](V015-FIXES.md)。
 
 <!-- 编号：4：修改；主要修改内容：更新0.1.5安装默认版本、通知激活日志和覆盖验收；修改目的：定位桌面Handler身份差异；完成后简述：不要求证书/包身份。 -->
+
+0.1.6：退出 0.1.5 后，选原 D 盘安装目录覆盖。设置状态区列出用户数据目录下的 `logs/follow.log`，不随安装盘切换。
+
+<!-- 编号：5：修改；主要修改内容：更新 0.1.6 默认产物；修改目的：覆盖安装验收；完成后简述：通知链路不变。 -->
