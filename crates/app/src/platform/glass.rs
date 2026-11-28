@@ -29,6 +29,18 @@ pub struct Style {
     pub sigma: f32,
 }
 impl Style {
+    pub const MUSIC: Self = Self {
+        radius: 15.,
+        pad: 0.,
+        tint: 0.12,
+        sigma: 30.,
+    };
+    pub const MUSIC_POPUP: Self = Self {
+        radius: 22.,
+        pad: 14.,
+        tint: 0.36,
+        sigma: 30.,
+    };
     pub const TAIL: Self = Self {
         radius: 0.,
         pad: 0.,
@@ -496,3 +508,8 @@ fn transparency_enabled() -> bool {
 // 主要修改内容：HostBackdrop/高斯模糊/饱和度、圆角裁剪、独立 tint/透明前景和圆角 Gaussian 阴影。
 // 修改目的：适配 MacDock GlassSurfaceWindow/BackdropEffects 的合成拓扑，去掉系统矩形底和边框。
 // 完成后简述：表面随隐藏释放；仅显示时执行 220ms 合成器动画，不恢复常驻帧循环。
+
+// 编号：3：修改
+// 主要修改内容：音乐胶囊/控台的MacDock圆角、背景和阴影参数。
+// 修改目的：212DIP胶囊与328×188控台共用透明玻璃。
+// 完成后简述：无单独持续合成循环，隐藏由Surface释放。

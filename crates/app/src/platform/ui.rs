@@ -1,4 +1,4 @@
-use super::device_lists;
+use super::{app_launch, device_lists, media};
 use super::{
     desktop::{self, Hooks},
     glass::Style,
@@ -51,6 +51,11 @@ const NOTICE: usize = 3;
 const CORNER: usize = 4;
 const TOAST: usize = 5;
 const FEEDBACK: usize = 6;
+const MUSIC_HOVER: usize = 7;
+const MUSIC_DISMISS: usize = 8;
+const MUSIC_PROGRESS: usize = 9;
+const MUSIC: isize = 4;
+const MUSIC_POPUP: isize = 5;
 const TAIL: isize = 1;
 const PANEL: isize = 2;
 const OVERFLOW: isize = 3;
@@ -63,6 +68,10 @@ enum Action {
     Wifi,
     Bluetooth,
     Media(u8),
+    MusicPlayer,
+    MusicVolume,
+    MusicMute,
+    PinToggle(String),
     Volume,
     Mute,
     Brightness,
@@ -99,7 +108,7 @@ struct Surface {
 impl Surface {
     fn new(instance: HINSTANCE, device: Rc<DevicePool>, kind: isize, title: &str) -> Result<Self> {
         unsafe {
-            let passive = kind == TAIL || kind >= BANNER;
+            let passive = [TAIL, MUSIC, MUSIC_POPUP].contains(&kind) || kind >= BANNER;
             let window = CreateWindowExW(
                 WS_EX_TOOLWINDOW
                     | WS_EX_NOREDIRECTIONBITMAP
@@ -126,6 +135,8 @@ impl Surface {
                 TAIL => Style::TAIL,
                 PANEL => Style::PANEL,
                 OVERFLOW => Style::POPUP,
+                MUSIC => Style::MUSIC,
+                MUSIC_POPUP => Style::MUSIC_POPUP,
                 _ => Style::NOTICE,
             };
 
@@ -168,7 +179,7 @@ impl Surface {
                 self.topmost = topmost;
                 if resized {
                     // 只有黑色尾巴需要非矩形命中区。玻璃窗使用合成器圆角，阴影外围保持透明。
-                    if self.style.pad == 0. {
+                    if self.style.sigma == 0. {
                         let dot = CreateEllipticRgn(
                             0,
                             layout::px(5., dpi),
@@ -270,9 +281,9 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_NCHITTEST if GetWindowLongPtrW(window, GWLP_USERDATA) != 0 => {
             let kind = GetWindowLongPtrW(window, GWLP_USERDATA);
             let pad = layout::px(
-                if kind == PANEL {
+                if kind == PANEL || kind == MUSIC_POPUP {
                     14.
-                } else if kind == TAIL {
+                } else if kind == TAIL || kind == MUSIC {
                     0.
                 } else {
                     12.
@@ -288,6 +299,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
                     26.
                 } else if kind == TAIL {
                     0.
+                } else if kind == MUSIC {
+                    15.
+                } else if kind == MUSIC_POPUP {
+                    22.
                 } else {
                     20.
                 },
@@ -329,7 +344,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, w: WPARAM, l: 
         WM_MOUSEACTIVATE
             if {
                 let kind = GetWindowLongPtrW(window, GWLP_USERDATA);
-                kind == TAIL || kind >= BANNER
+                [TAIL, MUSIC, MUSIC_POPUP].contains(&kind) || kind >= BANNER
             } =>
         {
             LRESULT(MA_NOACTIVATE as isize)
@@ -353,6 +368,13 @@ struct Controller {
     config: Config,
     settings: Settings,
     tail: Surface,
+    music: Surface,
+    music_popup: Surface,
+    media: media::Service,
+    media_snapshot: media::Snapshot,
+    music_hover: Option<Instant>,
+    music_leave: Option<Instant>,
+    progress_at: Option<Instant>,
     panel: Surface,
     overflow: Surface,
     banners: Vec<Surface>,
@@ -373,10 +395,12 @@ struct Controller {
     island: Option<isize>,
     island_pid: u32,
     island_rect: Option<Rect>,
+    island_anchor: Option<desktop::IslandAnchor>,
     island_status: String,
     tail_layout: Option<TailLayout>,
     work: Rect,
     monitor: isize,
+    control_monitor: isize,
     dpi: u32,
     apps_dirty: bool,
     last_apps: Instant,
@@ -608,7 +632,17 @@ fn run_inner() -> std::result::Result<(), String> {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        for id in [MAINTENANCE, WORK, NOTICE, CORNER, TOAST, FEEDBACK] {
+        for id in [
+            MAINTENANCE,
+            WORK,
+            NOTICE,
+            CORNER,
+            TOAST,
+            FEEDBACK,
+            MUSIC_HOVER,
+            MUSIC_DISMISS,
+            MUSIC_PROGRESS,
+        ] {
             let _ = KillTimer(Some(host), id);
         }
         let _ = WTSUnRegisterSessionNotification(host);
@@ -626,6 +660,8 @@ impl Controller {
         let device = Rc::new(DevicePool::default());
         let settings = Settings::new(instance, &config)?;
         let tail = Surface::new(instance, device.clone(), TAIL, "岛仔控制中心入口与最近应用")?;
+        let music = Surface::new(instance, device.clone(), MUSIC, "音乐与同步歌词")?;
+        let music_popup = Surface::new(instance, device.clone(), MUSIC_POPUP, "音乐控台")?;
         let panel = Surface::new(instance, device.clone(), PANEL, "岛仔控制中心")?;
         let overflow = Surface::new(instance, device.clone(), OVERFLOW, "最近运行的应用")?;
         let mut banners = Vec::new();
@@ -644,17 +680,27 @@ impl Controller {
         settings.populate(&config, suppress.qualified(&config.notifications));
         let wake = Wake::new(host);
         let feed = Feed::start(wake.clone(), !config.notifications.enabled);
+        let media = media::Service::start(wake.clone(), config.music.clone());
+        let backend = Backend::start(wake.clone());
+        backend.configure_brightness(config.brightness.clone());
         Ok(Self {
             host,
             store,
             config,
             settings,
             tail,
+            music,
+            music_popup,
+            media,
+            media_snapshot: Default::default(),
+            music_hover: None,
+            music_leave: None,
+            progress_at: None,
             panel,
             overflow,
             banners,
             hooks: Some(Hooks::new(host)),
-            backend: Backend::start(wake.clone()),
+            backend,
             device_worker: device_lists::Worker::start(wake.clone()),
             device_selection: Selection::default(),
             device_page: None,
@@ -670,10 +716,12 @@ impl Controller {
             island: None,
             island_pid: 0,
             island_rect: None,
+            island_anchor: None,
             island_status: String::new(),
             tail_layout: None,
             work,
             monitor: monitor.0 as isize,
+            control_monitor: monitor.0 as isize,
             dpi: 96,
             apps_dirty: true,
             last_apps: now - Duration::from_secs(10),
@@ -725,11 +773,13 @@ impl Controller {
                 "已启用自动兼容隐藏（失败会停用，无需测试资格）".into()
             };
         self.settings.status(&format!(
-            "{}\r\n{}；{}\r\n隐藏日志：{}\r\n{}",
+            "{}\r\n{}；{}\r\n隐藏日志：{}\r\n亮度：{} · {}\r\n{}",
             self.island_status,
             self.notification_status,
             suppression,
             self.suppress.log_path().display(),
+            self.snapshot.brightness_name,
+            self.snapshot.brightness_detail,
             if self.feedback_until > Instant::now() {
                 &self.feedback
             } else {
@@ -746,6 +796,10 @@ impl Controller {
             self.suppress.qualified(&self.config.notifications),
         );
         self.update_status();
+        self.settings.running_apps(&self.apps);
+        if let Some(anchor) = &self.island_anchor {
+            self.store.log(&anchor.diagnostic());
+        }
         self.settings.show();
         if let Err(e) = self.follow() {
             self.store.log(&format!("打开设置后跟随检查失败：{e}"));
@@ -809,6 +863,11 @@ impl Controller {
         }
         self.feed
             .pause(!config.notifications.enabled || self.locked);
+        if self.config.brightness != config.brightness {
+            self.snapshot.brightness = None;
+            self.snapshot.brightness_detail = "正在检测选择屏幕…".into();
+        }
+        self.backend.configure_brightness(config.brightness.clone());
         self.config = config;
         self.discover_island = true;
         self.mouse_key = None;
@@ -827,6 +886,8 @@ impl Controller {
     fn follow(&mut self) -> Result<()> {
         if self.locked {
             self.tail.hide();
+            self.hide_music();
+            self.configure_media();
             return Ok(());
         }
         if let Some(raw) = self.island {
@@ -845,16 +906,21 @@ impl Controller {
                 self.last_discovery = Instant::now();
                 desktop::find_island(&self.config.island, self.island)
             } else {
+                let anchor = self
+                    .island
+                    .map(|raw| desktop::island_anchor(hwnd(raw), &self.config.island));
                 desktop::IslandMatch {
                     candidates: self.settings.candidates.clone(),
                     selected: self.island,
-                    rect: self.island.and_then(|raw| desktop::island_rect(hwnd(raw))),
+                    rect: anchor.as_ref().and_then(|a| a.body),
+                    anchor,
                     error: None,
                 }
             };
         self.settings.candidates(&found.candidates);
         self.island = found.selected;
         self.island_rect = found.rect;
+        self.island_anchor = found.anchor;
         if let Some(raw) = self.island {
             unsafe {
                 GetWindowThreadProcessId(hwnd(raw), Some(&mut self.island_pid));
@@ -887,7 +953,7 @@ impl Controller {
             self.icons.invalidate();
             self.icon_images.clear();
         }
-        if previous_monitor != self.monitor && self.panel_open {
+        if previous_monitor != self.monitor && self.panel_open && self.panel_from_dot {
             self.drag = None;
             self.backend.set_drag(false);
             unsafe {
@@ -921,16 +987,27 @@ impl Controller {
                 self.close_panel();
             }
         }
-        if self.panel_open {
+        self.position_music()?;
+        self.configure_media();
+        if self.panel_open && self.panel_from_dot {
             let r = self.panel_rect();
             self.panel.place(r, self.dpi, true)?;
+            let monitor = unsafe { MonitorFromWindow(self.panel.window, MONITOR_DEFAULTTONEAREST) }
+                .0 as isize;
+            if monitor != self.control_monitor {
+                self.control_monitor = monitor;
+                self.backend.send(Command::Refresh {
+                    monitor,
+                    panel: true,
+                });
+            }
         }
         if self.popup.is_some() {
             self.position_popup()?;
         }
         self.position_banners()?;
         if let Some(hooks) = &mut self.hooks {
-            hooks.watch_island(
+            let live = hooks.watch_island(
                 self.island,
                 if self.island.is_some() {
                     self.island_pid
@@ -938,10 +1015,329 @@ impl Controller {
                     0
                 },
             );
+            if !live {
+                self.island_status
+                    .push_str("；位置事件订阅失败，正在使用5秒安全兜底");
+            }
         }
         self.configure_mouse();
         self.update_status();
         Ok(())
+    }
+    fn configure_media(&self) {
+        let fits = self
+            .island_rect
+            .and_then(|r| {
+                layout::music(
+                    r,
+                    self.work,
+                    self.dpi,
+                    (self.config.island.offset_x, self.config.island.offset_y),
+                )
+            })
+            .is_some();
+        let mut effective = self.config.music.clone();
+        effective.lyrics_enabled &= !self.locked
+            && (self.panel_open
+                || self.config.music.enabled
+                    && fits
+                    && (!self.config.music.playing_only || self.media_snapshot.playing));
+        self.media.configure(
+            &effective,
+            !self.locked
+                && (self.panel_open || self.config.music.enabled && self.island_rect.is_some()),
+            self.music_popup.shown,
+        );
+    }
+    fn hide_music(&mut self) {
+        if matches!(self.drag, Some(Action::MusicVolume)) {
+            self.drag = None;
+            self.backend.set_drag(false);
+            unsafe {
+                if GetCapture() == self.music_popup.window {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
+        self.music.hide();
+        self.music_popup.hide();
+        self.music_hover = None;
+        self.music_leave = None;
+        self.progress_at = None;
+    }
+    fn position_music(&mut self) -> Result<()> {
+        let visible = self.config.music.enabled
+            && !self.locked
+            && self.media_snapshot.available
+            && (!self.config.music.playing_only || self.media_snapshot.playing);
+        if let Some(r) = self.island_rect.filter(|_| visible).and_then(|r| {
+            layout::music(
+                r,
+                self.work,
+                self.dpi,
+                (self.config.island.offset_x, self.config.island.offset_y),
+            )
+        }) {
+            let topmost = self.island.is_some_and(|h| unsafe {
+                GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
+            });
+            self.music.place(r, self.dpi, topmost)?;
+            if self.music_popup.shown {
+                self.place_music_popup()?;
+                if self.media_snapshot.playing && self.progress_at.is_none() {
+                    self.progress_at = Some(Instant::now() + Duration::from_secs(1));
+                } else if !self.media_snapshot.playing {
+                    self.progress_at = None;
+                }
+            }
+        } else {
+            self.hide_music();
+        }
+        self.configure_media();
+        Ok(())
+    }
+    fn place_music_popup(&mut self) -> Result<()> {
+        let a = self.music.rect;
+        let w = layout::px(328., self.music.dpi);
+        let h = layout::px(188., self.music.dpi);
+        let mut y = a.y - h - layout::px(10., self.music.dpi);
+        if y < self.work.y + layout::px(32., self.music.dpi) {
+            y = a.bottom() + layout::px(10., self.music.dpi);
+        }
+        self.music_popup.place(
+            layout::clamp_to_work(
+                Rect {
+                    x: a.x + a.w / 2 - w / 2,
+                    y,
+                    w,
+                    h,
+                },
+                self.work,
+            ),
+            self.music.dpi,
+            true,
+        )
+    }
+    fn show_music_popup(&mut self) -> Result<()> {
+        if !self.music.shown {
+            return Ok(());
+        }
+        self.popup = None;
+        self.overflow.hide();
+        if self.panel_open {
+            self.close_panel();
+        }
+        self.place_music_popup()?;
+        self.configure_media();
+        if self.media_snapshot.playing {
+            self.progress_at = Some(Instant::now() + Duration::from_secs(1));
+        }
+        Ok(())
+    }
+    fn draw_music(&mut self) {
+        let s = &mut self.music;
+        let c = s.canvas.as_ref().unwrap();
+        let v = &self.media_snapshot;
+        let w = s.rect.w as f32 * 96. / s.dpi as f32;
+        c.begin();
+        c.music_pill(bounds(1., 1., w - 2., 46.), 15.);
+        if let Some(art) = &v.art {
+            c.image_rounded(art, bounds(5., 5., 38., 38.), 8.);
+        } else {
+            c.album_placeholder(bounds(5., 5., 38., 38.), 8.);
+        }
+        if w > 90. {
+            let width = (w - if v.playing { 18. } else { 8. } - 51.).max(1.);
+            c.media_text(
+                &v.title,
+                bounds(51., 4., width, 20.96),
+                11.5,
+                true,
+                false,
+                WHITE,
+            );
+            let second = if self.config.music.lyrics_enabled && !v.current.is_empty() {
+                format!("♪ {}", v.current)
+            } else {
+                v.artist.clone()
+            };
+            c.media_text(
+                &second,
+                bounds(51., 23.04, width, 20.96),
+                10.2,
+                false,
+                false,
+                if v.synced {
+                    [1., 0.48, 0.62, 0.98]
+                } else {
+                    MUTED
+                },
+            );
+        }
+        if v.playing {
+            c.dot(
+                w - 10.,
+                24.,
+                3.2,
+                [48. / 255., 209. / 255., 88. / 255., 0.98],
+            );
+        }
+        s.add(
+            bounds(0., 0., w, 48.),
+            Action::MusicPlayer,
+            "打开当前媒体应用；悬停打开控台",
+        );
+    }
+    fn draw_music_popup(&mut self) {
+        let s = &mut self.music_popup;
+        let c = s.canvas.as_ref().unwrap();
+        let v = &self.media_snapshot;
+        let pink = [0.98, 0.24, 0.42, 0.95];
+        let lyric = [1., 0.48, 0.62, 0.98];
+        c.begin();
+        c.shell(bounds(0., 0., 328., 188.), 22.);
+        if s.hover_hit == Some(0) {
+            c.round(bounds(10., 10., 308., 66.), 12., [1., 1., 1., 0.10]);
+        }
+        if let Some(art) = &v.art {
+            c.image_rounded(art, bounds(14., 14., 56., 56.), 12.);
+        } else {
+            c.album_placeholder(bounds(14., 14., 56., 56.), 12.);
+        }
+        c.media_text(
+            &v.title,
+            bounds(82., 16., 230., 20.),
+            13.5,
+            true,
+            false,
+            WHITE,
+        );
+        let artist = if v.artist.is_empty() {
+            v.source_name.clone()
+        } else {
+            format!("{} · {}", v.artist, v.source_name)
+        };
+        c.media_text(
+            &artist,
+            bounds(82., 36., 230., 17.),
+            11.4,
+            false,
+            false,
+            MUTED,
+        );
+        let progress = if v.duration_ms > 0 {
+            v.position() as f32 / v.duration_ms as f32
+        } else {
+            0.
+        };
+        c.round(bounds(82., 61., 230., 3.5), 1.75, [1., 1., 1., 0.18]);
+        if progress > 0. {
+            c.round(
+                bounds(82., 61., 230. * progress.clamp(0., 1.), 3.5),
+                1.75,
+                pink,
+            );
+        }
+        let time = |ms: u64| format!("{}:{:02}", ms / 60000, ms / 1000 % 60);
+        c.media_text(
+            &format!("{} / {}", time(v.position()), time(v.duration_ms)),
+            bounds(82., 66., 230., 13.),
+            10.,
+            false,
+            false,
+            MUTED,
+        );
+        c.round(bounds(14., 82., 300., 39.), 10., [1., 1., 1., 0.10]);
+        let current = if self.config.music.lyrics_enabled && !v.current.is_empty() {
+            format!("♪ {}", v.current)
+        } else if !self.config.music.lyrics_enabled {
+            "联网歌词已关闭".into()
+        } else if v.loading {
+            "♪ 正在同步匹配双引擎歌词…".into()
+        } else {
+            "♪ 纯音乐或暂无时间轴歌词".into()
+        };
+        c.media_text(
+            &current,
+            bounds(20., 85., 288., if v.next.is_empty() { 33. } else { 18. }),
+            12.,
+            true,
+            true,
+            if v.synced { lyric } else { WHITE },
+        );
+        if self.config.music.lyrics_enabled && !v.next.is_empty() {
+            c.media_text(
+                &v.next,
+                bounds(20., 102., 288., 16.),
+                10.5,
+                false,
+                true,
+                MUTED,
+            );
+        }
+        for (i, x, y, w, h, glyph) in [
+            (0, 16., 130., 34., 30., Glyph::Previous),
+            (
+                1,
+                56.,
+                128.,
+                38.,
+                34.,
+                if v.playing { Glyph::Pause } else { Glyph::Play },
+            ),
+            (2, 100., 130., 34., 30., Glyph::Next),
+        ] {
+            c.round(
+                bounds(x, y, w, h),
+                h / 2.,
+                if i == 1 {
+                    pink
+                } else if s.hover_hit == Some(i + 1) {
+                    [1., 1., 1., 0.22]
+                } else {
+                    [1., 1., 1., 0.10]
+                },
+            );
+            c.glyph(
+                glyph,
+                x + w / 2.,
+                y + h / 2.,
+                if i == 1 { 15. } else { 14. },
+                if v.controls[i] { WHITE } else { MUTED },
+            );
+        }
+        c.glyph(
+            Glyph::Speaker,
+            164.,
+            145.,
+            16.,
+            if v.muted { MUTED } else { WHITE },
+        );
+        let volume = if v.muted { 0. } else { v.volume.unwrap_or(0.) };
+        let knob = 180. + 132. * volume;
+        c.round(bounds(180., 142.75, 132., 4.5), 2.25, [1., 1., 1., 0.18]);
+        if volume > 0. {
+            c.round(bounds(180., 142.75, 132. * volume, 4.5), 2.25, BLUE);
+        }
+        c.dot(knob, 145., 6.2, WHITE);
+        s.add(
+            bounds(12., 12., 304., 64.),
+            Action::MusicPlayer,
+            "打开当前媒体应用",
+        );
+        for (i, r) in [
+            (0, bounds(16., 130., 34., 30.)),
+            (1, bounds(56., 128., 38., 34.)),
+            (2, bounds(100., 130., 34., 30.)),
+        ] {
+            s.add(
+                r,
+                Action::Media(i as u8),
+                ["上一首", "播放或暂停", "下一首"][i],
+            );
+        }
+        s.add(bounds(152., 133., 24., 24.), Action::MusicMute, "静音");
+        s.add(bounds(180., 133., 132., 24.), Action::MusicVolume, "音量");
     }
     fn panel_rect(&self) -> Rect {
         let w = layout::px(348., self.dpi);
@@ -990,10 +1386,13 @@ impl Controller {
         unsafe {
             let _ = SetForegroundWindow(self.panel.window);
         }
+        self.control_monitor =
+            unsafe { MonitorFromWindow(self.panel.window, MONITOR_DEFAULTTONEAREST) }.0 as isize;
         self.backend.send(Command::Refresh {
-            monitor: self.monitor,
+            monitor: self.control_monitor,
             panel: true,
         });
+        self.configure_media();
         self.position_banners()
     }
     fn close_panel(&mut self) {
@@ -1008,9 +1407,9 @@ impl Controller {
                 let _ = ReleaseCapture();
             }
         }
-        self.snapshot.media_art = None;
+        self.configure_media();
         self.backend.send(Command::Refresh {
-            monitor: self.monitor,
+            monitor: self.control_monitor,
             panel: false,
         });
     }
@@ -1026,11 +1425,18 @@ impl Controller {
     }
     fn refresh_apps(&mut self) -> Result<()> {
         let foreground = unsafe { GetForegroundWindow() }.0 as isize;
-        let next = self
+        let recent = self
             .recent
             .update(desktop::enumerate_apps(self.island), foreground);
+        let next = daozai_cc_core::model::merge_pinned(
+            &app_launch::runtime_pins(&self.config.apps.pinned),
+            recent,
+        );
         let changed = self.apps != next;
         self.apps = next;
+        if unsafe { IsWindowVisible(self.settings.hwnd) }.as_bool() {
+            self.settings.running_apps(&self.apps);
+        }
         self.icons.retain(&self.apps);
         self.icon_images
             .retain(|key| self.apps.iter().any(|app| &app.key == key));
@@ -1088,7 +1494,7 @@ impl Controller {
                 .apps
                 .iter()
                 .find(|a| &a.key == key)
-                .map(|a| a.windows.len())
+                .map(|a| a.windows.len() + 1)
                 .unwrap_or(0),
             None => 0,
         };
@@ -1209,6 +1615,9 @@ impl Controller {
             .next_deadline_ms(self.hovered)
             .map(|ms| self.last_tick + Duration::from_millis(ms));
         self.arm(NOTICE, notice);
+        self.arm(MUSIC_HOVER, self.music_hover);
+        self.arm(MUSIC_DISMISS, self.music_leave);
+        self.arm(MUSIC_PROGRESS, self.progress_at);
         self.arm(
             TOAST,
             self.suppress
@@ -1216,6 +1625,8 @@ impl Controller {
                 .map(|delay| Instant::now() + delay),
         );
         if !self.tail.shown
+            && !self.music.shown
+            && !self.music_popup.shown
             && !self.panel.shown
             && !self.overflow.shown
             && self.banners.iter().all(|surface| !surface.shown)
@@ -1293,6 +1704,24 @@ impl Controller {
         }
     }
     fn tick(&mut self) -> Result<()> {
+        let (media, error) = self.media.take();
+        if let Some(error) = error {
+            self.feedback(error);
+        }
+        if let Some(snapshot) = media {
+            self.media_snapshot = snapshot;
+            self.snapshot.media_art = self.media_snapshot.art.clone();
+            self.snapshot.media_title = self.media_snapshot.title.clone();
+            self.snapshot.media_source = self.media_snapshot.artist.clone();
+            self.snapshot.media_playing = self.media_snapshot.playing;
+            self.snapshot.media_available = self.media_snapshot.available;
+            self.snapshot.media_position = self.media_snapshot.position() as f32 / 1000.;
+            self.snapshot.media_duration = self.media_snapshot.duration_ms as f32 / 1000.;
+            self.panel.invalidate();
+            self.music.invalidate();
+            self.music_popup.invalidate();
+            self.position_music()?;
+        }
         // 在处理系统快照前保存绘制状态，才能发现正文更新和源通知移除。
         let before: Vec<_> = self
             .queue
@@ -1313,6 +1742,13 @@ impl Controller {
             };
             match event {
                 system::Event::Snapshot(mut s) => {
+                    s.media_art = self.media_snapshot.art.clone();
+                    s.media_title = self.media_snapshot.title.clone();
+                    s.media_source = self.media_snapshot.artist.clone();
+                    s.media_playing = self.media_snapshot.playing;
+                    s.media_available = self.media_snapshot.available;
+                    s.media_position = self.media_snapshot.position() as f32 / 1000.;
+                    s.media_duration = self.media_snapshot.duration_ms as f32 / 1000.;
                     if matches!(self.drag, Some(Action::Volume)) {
                         s.volume = self.snapshot.volume;
                         s.muted = self.snapshot.muted;
@@ -1326,11 +1762,17 @@ impl Controller {
                     if self.panel_open && self.snapshot != *s {
                         self.snapshot = *s;
                         self.panel.invalidate();
+                        self.update_status();
+                    } else if !self.panel_open && s.brightness_monitor == self.control_monitor {
+                        self.snapshot.brightness = s.brightness;
+                        self.snapshot.brightness_name = s.brightness_name;
+                        self.snapshot.brightness_detail = s.brightness_detail;
+                        self.update_status();
                     }
                 }
                 system::Event::Error(e) => self.feedback(&e),
                 system::Event::BrightnessFailure(monitor, error) => {
-                    if monitor == self.monitor {
+                    if monitor == self.control_monitor {
                         self.snapshot.brightness = None;
                         self.panel.invalidate();
                     }
@@ -1455,7 +1897,10 @@ impl Controller {
         self.queue.tick(
             elapsed,
             hovered,
-            self.config.notifications.duration_seconds * 1000,
+            self.config
+                .notifications
+                .duration_seconds
+                .saturating_mul(1000),
             capacity,
         );
         if before
@@ -1629,6 +2074,31 @@ impl Controller {
                             }
                             NOTICE => self.tick()?,
                             TOAST => self.process_suppression(),
+                            MUSIC_HOVER => {
+                                self.music_hover = None;
+                                if self.music.shown && mouse_inside(&self.music) {
+                                    self.show_music_popup()?;
+                                }
+                            }
+                            MUSIC_DISMISS => {
+                                self.music_leave = None;
+                                if self.drag.is_none()
+                                    && !mouse_inside(&self.music)
+                                    && !mouse_inside(&self.music_popup)
+                                {
+                                    self.music_popup.hide();
+                                    self.progress_at = None;
+                                    self.configure_media();
+                                }
+                            }
+                            MUSIC_PROGRESS => {
+                                self.progress_at = None;
+                                if self.music_popup.shown && self.media_snapshot.playing {
+                                    self.music_popup.invalidate();
+                                    self.progress_at =
+                                        Some(Instant::now() + Duration::from_secs(1));
+                                }
+                            }
                             CORNER => self.hot_corner()?,
                             FEEDBACK => {} // after_message 只在到期时撤销提示并重绘一次。
                             _ => {}
@@ -1657,6 +2127,30 @@ impl Controller {
                         self.apps_dirty = true;
                         self.discover_island = true;
                     }
+                    let known = self.island;
+                    let followed = events.iter().any(|(_, raw)| {
+                        Some(*raw) == known || desktop::is_island_event(hwnd(*raw))
+                    });
+                    if followed {
+                        if events.iter().any(|(kind, raw)| {
+                            Some(*raw) == known
+                                && [
+                                    EVENT_OBJECT_HIDE,
+                                    EVENT_OBJECT_CLOAKED,
+                                    EVENT_SYSTEM_MINIMIZESTART,
+                                    EVENT_OBJECT_DESTROY,
+                                ]
+                                .contains(kind)
+                        }) {
+                            self.tail.hide();
+                            self.hide_music();
+                            self.overflow.hide();
+                            self.popup = None;
+                        }
+                        if let Err(e) = self.follow() {
+                            self.feedback(&e.to_string());
+                        }
+                    }
                     let mut follow = false;
                     let mut foreground = false;
                     for (kind, raw) in events {
@@ -1665,6 +2159,8 @@ impl Controller {
                         }
                         if self.config.notifications.enabled
                             && !self.locked
+                            && Some(raw) != known
+                            && !desktop::is_island_event(hwnd(raw))
                             && [
                                 EVENT_OBJECT_CREATE,
                                 EVENT_OBJECT_SHOW,
@@ -1679,20 +2175,8 @@ impl Controller {
                             self.process_suppression();
                         }
                         foreground |= kind == EVENT_SYSTEM_FOREGROUND;
-                        if Some(raw) == self.island {
+                        if Some(raw) == self.island || desktop::is_island_event(hwnd(raw)) {
                             follow = true;
-                            if [
-                                EVENT_OBJECT_HIDE,
-                                EVENT_OBJECT_CLOAKED,
-                                EVENT_SYSTEM_MINIMIZESTART,
-                                EVENT_OBJECT_DESTROY,
-                            ]
-                            .contains(&kind)
-                            {
-                                self.tail.hide();
-                                self.overflow.hide();
-                                self.popup = None;
-                            }
                             if kind == EVENT_OBJECT_DESTROY {
                                 self.discover_island = true;
                             }
@@ -1724,11 +2208,14 @@ impl Controller {
                             } else if !name.is_empty() && desktop::may_be_app_window(hwnd(raw)) {
                                 self.apps_dirty = true;
                             }
-                        } else if kind != EVENT_OBJECT_LOCATIONCHANGE {
+                        } else if ![EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_STATECHANGE]
+                            .contains(&kind)
+                            && !desktop::is_island_event(hwnd(raw))
+                        {
                             self.apps_dirty = true;
                         }
                     }
-                    if (follow || foreground)
+                    if ((follow && !followed) || foreground)
                         && let Err(error) = self.follow()
                     {
                         self.feedback(&error.to_string());
@@ -1769,6 +2256,8 @@ impl Controller {
                         self.queue.reset();
                         self.close_panel();
                         self.tail.hide();
+                        self.hide_music();
+                        self.configure_media();
                         self.overflow.hide();
                         self.popup = None;
                         self.suppress.restore_recent();
@@ -1794,6 +2283,7 @@ impl Controller {
         if window == self.settings.hwnd {
             match id {
                 WM_DISPLAYCHANGE => {
+                    self.backend.topology_changed();
                     self.mouse_key = None;
                     self.discover_island = true;
                     if let Err(error) = self.follow() {
@@ -1864,6 +2354,10 @@ impl Controller {
             Some(1)
         } else if window == self.overflow.window {
             Some(2)
+        } else if window == self.music.window {
+            Some(8)
+        } else if window == self.music_popup.window {
+            Some(9)
         } else {
             self.banners
                 .iter()
@@ -1890,9 +2384,15 @@ impl Controller {
                         self.suppress.record("已自动停用：自定义通知绘制失败");
                         self.config.notifications.validated_environment = None;
                         let _ = self.store.save(&self.config);
-                        for surface in [&mut self.tail, &mut self.panel, &mut self.overflow]
-                            .into_iter()
-                            .chain(self.banners.iter_mut())
+                        for surface in [
+                            &mut self.tail,
+                            &mut self.panel,
+                            &mut self.overflow,
+                            &mut self.music,
+                            &mut self.music_popup,
+                        ]
+                        .into_iter()
+                        .chain(self.banners.iter_mut())
                         {
                             surface.canvas = None;
                         }
@@ -1902,11 +2402,15 @@ impl Controller {
                     return true;
                 }
                 WM_MOUSELEAVE => {
+                    if index == 8 || index == 9 {
+                        self.music_hover = None;
+                        self.music_leave = Some(Instant::now() + Duration::from_millis(240));
+                    }
                     let surface = self.surface_mut(index);
                     if surface.hover_hit.take().is_some() {
                         surface.invalidate();
                     }
-                    if index >= 3 && self.hovered == Some(index - 3) {
+                    if (3..8).contains(&index) && self.hovered == Some(index - 3) {
                         let _ = self.tick();
                         self.hovered = None;
                     }
@@ -1922,7 +2426,10 @@ impl Controller {
                     return true;
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_RBUTTONUP => {
-                    if id == WM_MOUSEMOVE && index >= 3 && self.hovered != Some(index - 3) {
+                    if id == WM_MOUSEMOVE
+                        && (3..8).contains(&index)
+                        && self.hovered != Some(index - 3)
+                    {
                         let _ = self.tick();
                         self.hovered = Some(index - 3);
                         let mut tracking = TRACKMOUSEEVENT {
@@ -1942,6 +2449,13 @@ impl Controller {
                         - self.surface(index).style.pad;
                     let hit = self.surface(index).hit(x, y);
                     if id == WM_MOUSEMOVE {
+                        if index == 8 || index == 9 {
+                            self.music_leave = None;
+                            if index == 8 && !self.music_popup.shown && self.music_hover.is_none() {
+                                self.music_hover =
+                                    Some(Instant::now() + Duration::from_millis(160));
+                            }
+                        }
                         let surface = self.surface_mut(index);
                         let hovered = surface.hits.iter().rposition(|h| {
                             x >= h.rect.left
@@ -1966,10 +2480,11 @@ impl Controller {
                     if id == WM_LBUTTONDOWN {
                         if let Some((action, _)) = &hit
                             && match action {
+                                Action::MusicVolume => self.media_snapshot.volume.is_some(),
                                 Action::Volume => self.snapshot.volume.is_some(),
                                 Action::Brightness => {
                                     self.snapshot.brightness.is_some()
-                                        && self.snapshot.brightness_monitor == self.monitor
+                                        && self.snapshot.brightness_monitor == self.control_monitor
                                 }
                                 _ => false,
                             }
@@ -1992,6 +2507,13 @@ impl Controller {
                             }
                             self.dispatch(action, Some(x));
                             self.backend.set_drag(false);
+                            if index == 9
+                                && !mouse_inside(&self.music_popup)
+                                && !mouse_inside(&self.music)
+                            {
+                                self.music_leave =
+                                    Some(Instant::now() + Duration::from_millis(240));
+                            }
                         } else if let Some((action, _)) = hit {
                             self.dispatch(action, Some(x));
                         }
@@ -2060,6 +2582,65 @@ impl Controller {
     fn settings_command(&mut self, id: u16, notification: u16) {
         let result: std::result::Result<(), String> = (|| match id {
             settings::SAVE => self.apply(self.settings.read(&self.config)?),
+            settings::BRIGHTNESS_REPROBE => {
+                let c = self.settings.read(&self.config)?;
+                self.apply(c)?;
+                if !self.panel_open {
+                    self.control_monitor = unsafe {
+                        MonitorFromWindow(self.settings.hwnd, MONITOR_DEFAULTTONEAREST)
+                    }
+                    .0 as isize;
+                    self.backend.send(Command::Refresh {
+                        monitor: self.control_monitor,
+                        panel: false,
+                    });
+                }
+                self.backend.reprobe();
+                self.feedback("已请求重新检测亮度，结果和原因显示在状态区");
+                Ok(())
+            }
+            settings::PIN_ADD_RUNNING | settings::PIN_ADD_FILE => {
+                let mut c = self.settings.read(&self.config)?;
+                let pin = if id == settings::PIN_ADD_RUNNING {
+                    Some(
+                        app_launch::from_app(
+                            self.settings.selected_running().ok_or("请先选择运行应用")?,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    app_launch::choose(self.settings.hwnd).map_err(|e| e.to_string())?
+                };
+                if let Some(pin) = pin {
+                    if c.apps.pinned.iter().any(|p| p.id == pin.id) {
+                        return Err("应用已固定".into());
+                    }
+                    c.apps.pinned.push(pin);
+                    self.apply(c)?;
+                }
+                Ok(())
+            }
+            settings::PIN_REMOVE | settings::PIN_UP | settings::PIN_DOWN => {
+                let mut c = self.settings.read(&self.config)?;
+                let mut i = self
+                    .settings
+                    .selected_pin()
+                    .filter(|i| *i < c.apps.pinned.len())
+                    .ok_or("请先选择固定项")?;
+                if id == settings::PIN_REMOVE {
+                    c.apps.pinned.remove(i);
+                } else if id == settings::PIN_UP && i > 0 {
+                    c.apps.pinned.swap(i, i - 1);
+                    i -= 1;
+                } else if id == settings::PIN_DOWN && i + 1 < c.apps.pinned.len() {
+                    c.apps.pinned.swap(i, i + 1);
+                    i += 1;
+                }
+                self.apply(c)?;
+                self.settings
+                    .select_pin(i.min(self.config.apps.pinned.len().saturating_sub(1)));
+                Ok(())
+            }
             settings::RELOAD => {
                 let config = self.store.load()?;
                 self.apply(config)
@@ -2210,7 +2791,12 @@ impl Controller {
                 }
                 Action::Media(command) => {
                     if self.snapshot.media_available {
-                        self.backend.send(Command::Media(command));
+                        if !self
+                            .media
+                            .send(self.media_snapshot.epoch, media::Command::Media(command))
+                        {
+                            self.feedback("媒体控制繁忙，请稍后重试");
+                        }
                     } else {
                         self.feedback("当前没有可控制的系统媒体会话");
                     }
@@ -2237,7 +2823,7 @@ impl Controller {
                     self.backend.send(Command::Mute(!self.snapshot.muted));
                 }
                 Action::Brightness => {
-                    if self.snapshot.brightness_monitor == self.monitor {
+                    if self.snapshot.brightness_monitor == self.control_monitor {
                         if let Some(old) = self.snapshot.brightness {
                             let value = (x.map(|x| (x - 26.) / 296.).unwrap_or(old).clamp(0., 1.)
                                 * 100.)
@@ -2246,10 +2832,14 @@ impl Controller {
                             if self.snapshot.brightness != Some(value) {
                                 self.snapshot.brightness = Some(value);
                                 self.panel.invalidate();
-                                self.backend.send(Command::Brightness(self.monitor, value));
+                                self.backend
+                                    .send(Command::Brightness(self.control_monitor, value));
                             }
                         } else {
-                            self.feedback("当前显示器不支持硬件亮度或 DDC/CI 已关闭");
+                            self.feedback(&format!(
+                                "{}：{}",
+                                self.snapshot.brightness_name, self.snapshot.brightness_detail
+                            ));
                         }
                     }
                 }
@@ -2262,11 +2852,21 @@ impl Controller {
                         .cloned();
                     if let Some(window) = target {
                         self.switch(&window);
+                    } else if let Some(pin) = self
+                        .config
+                        .apps
+                        .pinned
+                        .iter()
+                        .find(|p| key == format!("pin:{}", p.id))
+                    {
+                        app_launch::launch(pin)?;
                     } else {
                         self.feedback("目标窗口已关闭");
                     }
                 }
-                Action::Window(window) => self.switch(&window),
+                Action::Window(window) => {
+                    self.switch(&window);
+                }
                 Action::More => {
                     if self.popup.is_some() {
                         self.popup = None;
@@ -2291,20 +2891,104 @@ impl Controller {
                 }
                 Action::OpenNotice(index) => {
                     if let Some(notice) = self.queue.visible.get(index).map(|b| b.notice.clone()) {
-                        if let Some(window) = self
-                            .apps
-                            .iter()
-                            .find(|a| a.aumid.eq_ignore_ascii_case(&notice.app_id))
-                            .and_then(|a| a.windows.first())
-                            .cloned()
-                        {
-                            self.switch(&window);
-                        } else {
-                            open_uri(&format!("shell:AppsFolder\\{}", notice.app_id))?;
+                        let steps = daozai_cc_core::activation::plan(
+                            &notice.app_id,
+                            &self.apps,
+                            &app_launch::runtime_pins(&self.config.apps.pinned),
+                        );
+                        let mut activated = false;
+                        for step in steps {
+                            use daozai_cc_core::activation::Step;
+                            activated = match step {
+                                Step::Aumid(id) => app_launch::activate_aumid(&id).is_ok(),
+                                Step::Window(window) => {
+                                    if !self.switch(&window) {
+                                        return Ok(());
+                                    }
+                                    true
+                                }
+                                Step::Pinned(pin) => app_launch::launch(&pin).is_ok(),
+                                Step::Executable(path) => {
+                                    app_launch::launch(&daozai_cc_core::config::PinnedApp {
+                                        id: "notice-source".into(),
+                                        name: String::new(),
+                                        aumid: String::new(),
+                                        exe: path.clone(),
+                                        launch_kind: daozai_cc_core::config::LaunchKind::Exe,
+                                        launch_target: path,
+                                        arguments: String::new(),
+                                    })
+                                    .is_ok()
+                                }
+                                Step::Shell(id) => app_launch::shell_identity(&id).is_ok(),
+                            };
+                            if activated {
+                                break;
+                            }
                         }
-                        self.queue.dismiss(index);
-                        self.position_banners()?;
+                        if activated {
+                            self.queue.dismiss(index);
+                            self.position_banners()?;
+                        } else {
+                            self.feedback("无法激活通知来源应用；请从系统界面打开");
+                        }
                     }
+                }
+                Action::PinToggle(key) => {
+                    let mut config = self
+                        .settings
+                        .read(&self.config)
+                        .unwrap_or_else(|_| self.config.clone());
+                    if let Some(index) = config
+                        .apps
+                        .pinned
+                        .iter()
+                        .position(|p| key == format!("pin:{}", p.id))
+                    {
+                        config.apps.pinned.remove(index);
+                    } else if let Some(app) = self.apps.iter().find(|a| a.key == key) {
+                        let pin = app_launch::from_app(app)?;
+                        if !config.apps.pinned.iter().any(|p| p.id == pin.id) {
+                            config.apps.pinned.push(pin);
+                        }
+                    }
+                    self.apply(config)
+                        .map_err(|_| Error::new(E_FAIL, "无法保存固定项，请检查设置"))?;
+                    self.popup = None;
+                    self.overflow.hide();
+                }
+                Action::MusicPlayer => {
+                    let source = self.media_snapshot.source.clone();
+                    if let Some(window) = app_launch::media_window(&source, &self.apps) {
+                        self.switch(&window);
+                    } else {
+                        app_launch::activate_aumid(&source)
+                            .or_else(|_| app_launch::shell_identity(&source))?;
+                    }
+                    self.music_popup.hide();
+                    self.progress_at = None;
+                    self.configure_media();
+                }
+                Action::MusicVolume => {
+                    if let Some(old) = self.media_snapshot.volume {
+                        let value = x.map(|x| (x - 180.) / 132.).unwrap_or(old).clamp(0., 1.);
+                        self.media_snapshot.volume = Some(value);
+                        self.music_popup.invalidate();
+                        if self.drag.is_none()
+                            || self.last_drag.elapsed() >= Duration::from_millis(60)
+                        {
+                            let _ = self
+                                .media
+                                .send(self.media_snapshot.epoch, media::Command::Volume(value));
+                            self.last_drag = Instant::now();
+                        }
+                    }
+                }
+                Action::MusicMute => {
+                    let _ = self.media.send(
+                        self.media_snapshot.epoch,
+                        media::Command::Mute(!self.media_snapshot.muted),
+                    );
                 }
             }
             Ok(())
@@ -2313,11 +2997,12 @@ impl Controller {
             self.feedback(&e.to_string());
         }
     }
-    fn switch(&mut self, window: &AppWindow) {
+    fn switch(&mut self, window: &AppWindow) -> bool {
         self.overflow.hide();
         self.popup = None;
         self.close_panel();
-        if !desktop::activate(window) {
+        let activated = desktop::activate(window);
+        if !activated {
             self.feedback(
                 "Windows 阻止了前台切换，或目标已关闭。请通过系统界面切换；程序不会强抢焦点。",
             );
@@ -2327,6 +3012,7 @@ impl Controller {
             }
         }
         self.apps_dirty = true;
+        activated
     }
     fn key(&mut self, index: usize, key: u32) {
         if key == VK_ESCAPE.0 as u32 {
@@ -2382,6 +3068,8 @@ impl Controller {
             0 => &self.tail,
             1 => &self.panel,
             2 => &self.overflow,
+            8 => &self.music,
+            9 => &self.music_popup,
             _ => &self.banners[index - 3],
         }
     }
@@ -2390,6 +3078,8 @@ impl Controller {
             0 => &mut self.tail,
             1 => &mut self.panel,
             2 => &mut self.overflow,
+            8 => &mut self.music,
+            9 => &mut self.music_popup,
             _ => &mut self.banners[index - 3],
         }
     }
@@ -2422,6 +3112,8 @@ impl Controller {
             0 => self.draw_tail(),
             1 => self.draw_panel(),
             2 => self.draw_overflow(),
+            8 => self.draw_music(),
+            9 => self.draw_music_popup(),
             _ => self.draw_notice(index - 3),
         }
         let s = self.surface(index);
@@ -2433,7 +3125,7 @@ impl Controller {
             c.outline(hit.rect, 8., [1., 1., 1., 0.6]);
         }
         c.finish()?;
-        if index >= 3
+        if (3..8).contains(&index)
             && self.banners[index - 3].shown
             && let Some(probe) = &mut self.suppress.probe
             && self
@@ -2444,7 +3136,7 @@ impl Controller {
         {
             probe.custom_shown = true;
         }
-        if index >= 3 {
+        if (3..8).contains(&index) {
             if let Some(banner) = self.queue.visible.get(index - 3) {
                 self.suppress.rendered(&banner.notice);
             }
@@ -2467,7 +3159,11 @@ impl Controller {
             for (i, app) in self.apps.iter().take(layout.visible).enumerate() {
                 let x = 42. + i as f32 * 36.;
                 if let Some(bitmap) = self.icon_images.peek(&app.key).filter(|b| b.width > 0) {
-                    c.image(bitmap, bounds(x, 5., 30., 30.));
+                    c.faded_image(
+                        bitmap,
+                        bounds(x, 5., 30., 30.),
+                        if app.windows.is_empty() { 0.42 } else { 1. },
+                    );
                 } else {
                     c.round(bounds(x, 5., 30., 30.), 8., [1., 1., 1., 0.12]);
                     c.text(
@@ -2477,6 +3173,9 @@ impl Controller {
                         true,
                         WHITE,
                     );
+                }
+                if app.windows.is_empty() {
+                    c.text("未运行", bounds(x - 2., 30., 34., 10.), 7., false, MUTED);
                 }
                 if app.active {
                     c.round(bounds(x + 9., 36., 12., 3.), 1.5, [0.5, 0.72, 1., 1.]);
@@ -2664,8 +3363,20 @@ impl Controller {
         );
         c.slider(
             300.,
-            "显示器 · 亮度",
-            if v.brightness_monitor == self.monitor {
+            &format!(
+                "{} · {}",
+                if v.brightness_name.is_empty() {
+                    "显示器"
+                } else {
+                    &v.brightness_name
+                },
+                if v.brightness.is_some() {
+                    "亮度"
+                } else {
+                    &v.brightness_detail
+                }
+            ),
+            if v.brightness_monitor == self.control_monitor {
                 v.brightness
             } else {
                 None
@@ -2894,7 +3605,11 @@ impl Controller {
                 {
                     entries.push((
                         app.name.clone(),
-                        format!("{} 个窗口", app.windows.len()),
+                        if app.windows.is_empty() {
+                            "未运行，点击启动".into()
+                        } else {
+                            format!("{} 个窗口", app.windows.len())
+                        },
                         Action::App(app.key.clone()),
                         self.icon_images.peek(&app.key),
                     ));
@@ -2902,7 +3617,25 @@ impl Controller {
             }
             Some(Popup::Windows(key)) => {
                 if let Some(app) = self.apps.iter().find(|a| &a.key == key) {
-                    for window in app.windows.iter().skip(self.popup_scroll).take(9) {
+                    if self.popup_scroll == 0 {
+                        entries.push((
+                            if key.starts_with("pin:") {
+                                "取消固定"
+                            } else {
+                                "固定此应用"
+                            }
+                            .into(),
+                            "固定项按保存顺序显示".into(),
+                            Action::PinToggle(key.clone()),
+                            self.icon_images.peek(key),
+                        ));
+                    }
+                    for window in app
+                        .windows
+                        .iter()
+                        .skip(self.popup_scroll.saturating_sub(1))
+                        .take(if self.popup_scroll == 0 { 8 } else { 9 })
+                    {
                         entries.push((
                             window.title.clone(),
                             if window.minimized {
@@ -3057,3 +3790,8 @@ fn monitor_dpi(monitor: HMONITOR) -> u32 {
 // 主要修改内容：自动隐藏事件直达、250ms 读取触发、200ms 核实与用户目录日志；展开照常跟随，设置前后重查可见性；三类设备箭头二级页。
 // 修改目的：修复五项本机反馈中的门控、延迟和尾巴残留。
 // 完成后简述：隐藏失败/健康超时持久化原因，旧测试仅辅助，保留资源释放。
+
+// 编号：6：修改
+// 主要修改内容：1A顶部贴边、2B音乐胶囊/控台/事件媒体、3B固定管理、4B亮度状态、通知安全激活与永久时长。
+// 修改目的：按已确认0.1.4范围适配MacDock观感，保持5A三秒恢复。
+// 完成后简述：音乐隐藏释放，进度仅弹层可见按秒重绘，无位置动画；身份不按名称猜测。

@@ -64,7 +64,7 @@ pub fn tail(
     let minimum = unit(if total > 0 { 78. } else { 30. }).min(work.w);
     let x = desired_x.clamp(work.x, (work.right() - minimum).max(work.x));
     let h = unit(40.);
-    let y = island.y + (island.h - h) / 2 + unit(offset.1 as f32);
+    let y = island.y + unit(15.) - h / 2 + unit(offset.1 as f32);
     if !island.intersects(work) || work.w < unit(30.) || work.h <= 0 {
         return None;
     }
@@ -287,3 +287,54 @@ mod tests {
 // 主要修改内容：岛展开靠近屏幕边缘仍保留入口和溢出按钮，尾巴位置限于工作区。
 // 修改目的：展开不再导致布局无空间就消失。
 // 完成后简述：必要时折叠图标，可能贴在岛右缘内侧；不移动岛或任务栏。
+
+/// 左侧音乐胶囊，MacDock 默认尺寸 212×48 DIP；空间不足只缩短文字，不跨到屏幕其它边。
+pub fn music(island: Rect, work: Rect, dpi: u32, offset: (i32, i32)) -> Option<Rect> {
+    if !island.intersects(work) {
+        return None;
+    }
+    let gap = px(3., dpi);
+    let right = island.x - gap + px(offset.0 as f32, dpi);
+    let w = px(212., dpi).min(right - work.x);
+    if w < px(40., dpi) {
+        return None;
+    }
+    let h = px(48., dpi);
+    Some(Rect {
+        x: right - w,
+        y: (island.y + px(15., dpi) - h / 2 + px(offset.1 as f32, dpi))
+            .clamp(work.y, (work.bottom() - h).max(work.y)),
+        w,
+        h,
+    })
+}
+#[cfg(test)]
+mod follow_tests {
+    use super::*;
+    #[test]
+    fn expanded_height_does_not_drop_tail_and_music_stays_adjacent() {
+        let work = Rect {
+            x: -1920,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let r = Rect {
+            x: -1000,
+            y: 10,
+            w: 240,
+            h: 30,
+        };
+        let a = tail(r, work, 144, 3, 5, (0, 0)).unwrap();
+        let b = tail(Rect { h: 300, ..r }, work, 144, 3, 5, (0, 0)).unwrap();
+        assert_eq!(a.rect.y, b.rect.y);
+        assert_eq!(a.rect.x, r.right() + px(3., 144));
+        let m = music(r, work, 144, (0, 0)).unwrap();
+        assert_eq!(m.right(), r.x - px(3., 144));
+        assert_eq!(m.w, px(212., 144));
+    }
+}
+// 编号：4：修改
+// 主要修改内容：1A 顶部控制带对齐、左侧 212 DIP 音乐布局。
+// 修改目的：展开只随右缘立即让位，不跟大面板中心向下移动。
+// 完成后简述：不引入动画或高频定时器，边缘继续折叠。

@@ -127,6 +127,7 @@ pub struct Canvas {
     stroke: ID2D1StrokeStyle,
     bitmap: Option<ID2D1Bitmap1>,
     images: RefCell<Cache<usize, (Bitmap, ID2D1Bitmap1)>>,
+    media_formats: RefCell<Cache<(u32, bool, bool), IDWriteTextFormat>>,
     formats: RefCell<Cache<(u32, bool), IDWriteTextFormat>>,
     brush: ID2D1SolidColorBrush,
     size: (u32, u32),
@@ -176,6 +177,7 @@ impl Canvas {
                 stroke,
                 bitmap: None,
                 images: RefCell::new(Cache::new(32, 2 * 1024 * 1024)),
+                media_formats: RefCell::new(Cache::new(24, 24)),
                 formats: RefCell::new(Cache::new(16, 16)),
                 brush: context.CreateSolidColorBrush(&color(WHITE), None)?,
                 size: (0, 0),
@@ -320,6 +322,110 @@ impl Canvas {
             }
         }
     }
+    pub fn media_text(
+        &self,
+        text: &str,
+        rect: D2D_RECT_F,
+        size: f32,
+        bold: bool,
+        center: bool,
+        fill: Color,
+    ) {
+        let key = (size.to_bits(), bold, center);
+        let mut cache = self.media_formats.borrow_mut();
+        unsafe {
+            if cache.get(&key).is_none()
+                && let Ok(f) = self.device.dwrite.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    if bold {
+                        DWRITE_FONT_WEIGHT_SEMI_BOLD
+                    } else {
+                        DWRITE_FONT_WEIGHT_NORMAL
+                    },
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("zh-CN"),
+                )
+            {
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let _ = f.SetTextAlignment(if center {
+                    DWRITE_TEXT_ALIGNMENT_CENTER
+                } else {
+                    DWRITE_TEXT_ALIGNMENT_LEADING
+                });
+                if let Ok(sign) = self.device.dwrite.CreateEllipsisTrimmingSign(&f) {
+                    let _ = f.SetTrimming(
+                        &DWRITE_TRIMMING {
+                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                            ..Default::default()
+                        },
+                        &sign,
+                    );
+                }
+                cache.insert(key, f, 1);
+            }
+            if let Some(f) = cache.get(&key) {
+                self.brush.SetColor(&color(fill));
+                self.context.DrawText(
+                    &text.encode_utf16().collect::<Vec<_>>(),
+                    f,
+                    &rect,
+                    &self.brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+    pub fn album_placeholder(&self, rect: D2D_RECT_F, radius: f32) {
+        self.round(rect, radius, [0.98, 0.24, 0.42, 0.96]);
+        let unit = (rect.right - rect.left) / 38.;
+        let cx = (rect.right + rect.left) / 2.;
+        let cy = (rect.bottom + rect.top) / 2.;
+        unsafe {
+            self.brush.SetColor(&color(WHITE));
+            for (x, y) in [(-4.5, 5.), (4.5, 3.2)] {
+                self.context.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: cx + x * unit,
+                            Y: cy + y * unit,
+                        },
+                        radiusX: 3. * unit,
+                        radiusY: 2.4 * unit,
+                    },
+                    &self.brush,
+                );
+            }
+        }
+        self.line(
+            cx - 1.8 * unit,
+            cy + 4.6 * unit,
+            cx - 1.8 * unit,
+            cy - 6.8 * unit,
+            1.8 * unit,
+            WHITE,
+        );
+        self.line(
+            cx + 7.2 * unit,
+            cy + 2.8 * unit,
+            cx + 7.2 * unit,
+            cy - 8.5 * unit,
+            1.8 * unit,
+            WHITE,
+        );
+        self.line(
+            cx - 1.8 * unit,
+            cy - 6.8 * unit,
+            cx + 7.2 * unit,
+            cy - 8.5 * unit,
+            2.8 * unit,
+            WHITE,
+        );
+    }
     fn image_bitmap(&self, image: &Bitmap) -> Option<ID2D1Bitmap1> {
         if image.width == 0
             || image.height == 0
@@ -369,6 +475,46 @@ impl Canvas {
                 );
             }
         }
+    }
+    pub fn faded_image(&self, image: &Bitmap, rect: D2D_RECT_F, opacity: f32) {
+        if let Some(bitmap) = self.image_bitmap(image) {
+            unsafe {
+                self.context.DrawBitmap(
+                    &bitmap,
+                    Some(&rect),
+                    opacity,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+    pub fn music_pill(&self, rect: D2D_RECT_F, radius: f32) {
+        self.gradient(
+            rect,
+            radius,
+            &[(0., [1., 1., 1., 0.13]), (1., [0.85, 0.90, 1., 0.065])],
+            false,
+            false,
+        );
+        self.gradient_width(
+            bounds(
+                rect.left + 0.425,
+                rect.top + 0.425,
+                rect.right - rect.left - 0.85,
+                rect.bottom - rect.top - 0.85,
+            ),
+            radius - 0.425,
+            &[
+                (0., [1., 1., 1., 0.18]),
+                (0.55, [1., 1., 1., 0.0396]),
+                (1., [1., 1., 1., 0.0936]),
+            ],
+            true,
+            true,
+            0.85,
+        );
     }
     pub fn image_rounded(&self, image: &Bitmap, rect: D2D_RECT_F, radius: f32) {
         if let Some(bitmap) = self.image_bitmap(image) {
@@ -442,6 +588,17 @@ impl Canvas {
         diagonal: bool,
         outline: bool,
     ) {
+        self.gradient_width(rect, radius, stops, diagonal, outline, 1.15);
+    }
+    fn gradient_width(
+        &self,
+        rect: D2D_RECT_F,
+        radius: f32,
+        stops: &[(f32, Color)],
+        diagonal: bool,
+        outline: bool,
+        width: f32,
+    ) {
         let stops: Vec<_> = stops
             .iter()
             .map(|(at, c)| D2D1_GRADIENT_STOP {
@@ -473,7 +630,7 @@ impl Canvas {
                 };
                 if outline {
                     self.context
-                        .DrawRoundedRectangle(&rounded, &brush, 1.15, None);
+                        .DrawRoundedRectangle(&rounded, &brush, width, None);
                 } else {
                     self.context.FillRoundedRectangle(&rounded, &brush);
                 }
@@ -862,3 +1019,8 @@ impl Drop for Canvas {
 // 主要修改内容：声音百分比为右侧二级页箭头预留位置。
 // 修改目的：箭头、读数、滑块不重叠，保持原玻璃样式。
 // 完成后简述：只改变静态布局，无新增渲染循环。
+
+// 编号：5：修改
+// 主要修改内容：离线固定图标弱化与MacDock音乐胶囊渐变/高光。
+// 修改目的：保留真实图标，音乐观感按原参数适配。
+// 完成后简述：复用有界图片缓存，按需绘制。

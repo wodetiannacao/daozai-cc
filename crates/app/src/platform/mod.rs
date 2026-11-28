@@ -1,10 +1,14 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 // Windows FFI 均限制在本模块；回调不持有 Rust 界面对象，避免消息重入别名。
+mod app_launch;
 mod desktop;
 mod device_lists;
+mod display;
 mod glass;
 mod graphics;
 mod icons;
+mod lyrics_net;
+mod media;
 mod mouse;
 mod notification;
 mod notification_db;
@@ -43,3 +47,8 @@ pub use util::fatal;
 // 主要修改内容：接入 toast 诊断及可见二级列表后台。
 // 修改目的：完成 0.1.3 本机反馈修复。
 // 完成后简述：保持 Windows 边界隔离。
+
+// 编号：6：修改
+// 主要修改内容：接入共享媒体、歌词、应用激活与显示拓扑模块。
+// 修改目的：实现已确认 0.1.4 范围。
+// 完成后简述：平台调用继续隔离。

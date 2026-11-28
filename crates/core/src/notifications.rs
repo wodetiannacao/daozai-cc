@@ -17,7 +17,7 @@ impl Notice {
 #[derive(Debug, Clone)]
 pub struct Banner {
     pub notice: Notice,
-    pub remaining_ms: u64,
+    pub remaining_ms: Option<u64>,
 }
 #[derive(Default)]
 pub struct NotificationQueue {
@@ -76,11 +76,13 @@ impl NotificationQueue {
                 .is_some_and(|at| self.clock_ms.saturating_sub(*at) <= 30_000)
         });
         for (i, banner) in self.visible.iter_mut().enumerate() {
-            if hovered != Some(i) {
-                banner.remaining_ms = banner.remaining_ms.saturating_sub(elapsed_ms);
+            if hovered != Some(i)
+                && let Some(ms) = &mut banner.remaining_ms
+            {
+                *ms = ms.saturating_sub(elapsed_ms);
             }
         }
-        self.visible.retain(|b| b.remaining_ms > 0);
+        self.visible.retain(|b| b.remaining_ms != Some(0));
         let capacity = capacity.min(5);
         self.visible.truncate(capacity);
         while self.visible.len() < capacity {
@@ -90,7 +92,7 @@ impl NotificationQueue {
             self.queued_at.remove(&notice.key());
             self.visible.push(Banner {
                 notice,
-                remaining_ms: duration_ms,
+                remaining_ms: (duration_ms != 0).then_some(duration_ms),
             });
         }
         self.queued_at
@@ -102,7 +104,7 @@ impl NotificationQueue {
             .iter()
             .enumerate()
             .filter(|(index, _)| Some(*index) != hovered)
-            .map(|(_, banner)| banner.remaining_ms.max(1))
+            .filter_map(|(_, banner)| banner.remaining_ms.map(|ms| ms.clamp(1, 86_400_000)))
             .chain(self.queued_at.values().map(|at| {
                 30_001u64
                     .saturating_sub(self.clock_ms.saturating_sub(*at))
@@ -132,6 +134,23 @@ mod tests {
             title: id.to_string(),
             body: "内容".into(),
         }
+    }
+    #[test]
+    fn persistent_and_huge_banners_do_not_overflow_or_spin() {
+        let mut q = NotificationQueue::default();
+        q.snapshot(vec![]);
+        q.snapshot(vec![n(1)]);
+        q.tick(0, None, 0, 3);
+        q.tick(u64::MAX, None, 0, 3);
+        assert_eq!(q.visible.len(), 1);
+        assert_eq!(q.next_deadline_ms(None), None);
+        q.dismiss(0);
+        assert!(q.visible.is_empty());
+        q.snapshot(vec![n(2)]);
+        q.tick(0, None, u64::MAX, 3);
+        assert_eq!(q.next_deadline_ms(None), Some(86_400_000));
+        q.tick(5000, Some(0), u64::MAX, 3);
+        assert_eq!(q.visible[0].remaining_ms, Some(u64::MAX));
     }
     #[test]
     fn source_reset_does_not_replay_history_and_ids_keep_64_bits() {
@@ -179,10 +198,15 @@ mod tests {
         assert_eq!(q.pending.len(), 64);
         q.tick(0, None, 5000, 3);
         q.tick(3000, Some(0), 5000, 3);
-        assert_eq!(q.visible[0].remaining_ms, 5000);
+        assert_eq!(q.visible[0].remaining_ms, Some(5000));
         q.tick(3000, Some(0), 5000, 3);
         assert_eq!(q.visible[0].notice.id, 36);
-        assert!(q.visible.iter().skip(1).all(|b| b.remaining_ms == 5000));
+        assert!(
+            q.visible
+                .iter()
+                .skip(1)
+                .all(|b| b.remaining_ms == Some(5000))
+        );
     }
     #[test]
     fn no_space_does_not_replay_stale_backlog() {
@@ -230,3 +254,8 @@ mod tests {
 // 主要修改内容：通知 ID 扩展为 64 位，保留通知库完整行标识。
 // 修改目的：避免 SQLite ID 截断碰撞，同时保持原有有界队列与基线。
 // 完成后简述：WinRT ID 无损提升，两条来源切换另行重建基线。
+
+// 编号：4：修改
+// 主要修改内容：剩余时长用 Option 表达永久卡片，超长期限按日分段挂计时器。
+// 修改目的：0 秒不闪退，大值不溢出；保留悬停与队列上限。
+// 完成后简述：永久卡片无到期唤醒，手动关闭或源移除仍有效。

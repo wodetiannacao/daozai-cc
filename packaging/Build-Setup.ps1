@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.3',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.4',
     [string]$IsccPath
 )
 $ErrorActionPreference = 'Stop'
@@ -80,3 +80,5 @@ try {
 # 主要修改内容：版本同步 0.1.3。
 # 修改目的：交付本机五项反馈修复。
 # 完成后简述：安装器及工作区版本一致。
+
+# 编号：5：修改；主要修改内容：版本同步0.1.4；修改目的：交付已确认方案；完成后简述：普通EXE/Inno及原安装标识不变。

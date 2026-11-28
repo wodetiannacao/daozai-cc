@@ -20,6 +20,20 @@ pub const QUIT: u16 = 207;
 pub const RELOAD: u16 = 208;
 pub const TEST: u16 = 209;
 pub const OPEN_TOAST_LOG: u16 = 210;
+pub const PIN_ADD_RUNNING: u16 = 211;
+pub const PIN_ADD_FILE: u16 = 212;
+pub const PIN_REMOVE: u16 = 213;
+pub const PIN_UP: u16 = 214;
+pub const PIN_DOWN: u16 = 215;
+pub const BRIGHTNESS_REPROBE: u16 = 216;
+const MUSIC_ENABLED: u16 = 114;
+const LYRICS: u16 = 115;
+const PLAYING_ONLY: u16 = 116;
+const BRIGHTNESS_TARGET: u16 = 117;
+const PHYSICAL: u16 = 118;
+const PINS: u16 = 119;
+const RUNNING: u16 = 120;
+const INSETS: u16 = 121;
 pub const CANDIDATE: u16 = 112;
 const COUNT: u16 = 100;
 const ENABLED: u16 = 101;
@@ -49,6 +63,7 @@ pub struct Settings {
     dpi: u32,
     scroll: i32,
     pub candidates: Vec<isize>,
+    pub running: Vec<daozai_cc_core::model::App>,
     status_text: RefCell<String>,
 }
 impl Settings {
@@ -76,9 +91,10 @@ impl Settings {
                 dpi,
                 scroll: 0,
                 candidates: Vec::new(),
+                running: Vec::new(),
                 status_text: RefCell::new(String::new()),
             };
-            result.label(400, "运行中图标个数（1～10）", 20, 16, 280, 22)?;
+            result.label(400, "并排应用图标总数（含固定项）", 20, 16, 280, 22)?;
             result.edit(COUNT, &config.apps.visible_count.to_string(), 20, 42, 120)?;
             result.label(401, "通知位置", 320, 16, 260, 22)?;
             result.combo(POSITION, 320, 42, 280)?;
@@ -90,7 +106,7 @@ impl Settings {
                     LPARAM(wide(item).as_ptr() as isize),
                 );
             }
-            result.label(402, "通知显示时长（秒，3～30）", 20, 80, 280, 22)?;
+            result.label(402, "通知显示时长（秒，0=不自动消失）", 20, 80, 280, 22)?;
             result.edit(
                 DURATION,
                 &config.notifications.duration_seconds.to_string(),
@@ -153,12 +169,86 @@ impl Settings {
             }
             result.label(
                 411,
-                "通知到时自动消失；鼠标放在卡片上会暂停计时。",
+                "0=不自动消失；正整数不限30秒，悬停暂停，仅影响自家卡片。",
                 20,
                 136,
                 580,
                 22,
             )?;
+            result.check(MUSIC_ENABLED, "在岛左侧显示音乐胶囊", 20, 588, 580)?;
+            result.check(LYRICS, "联网同步歌词（默认开，可关闭）", 20, 622, 580)?;
+            result.label(
+                450,
+                "歌词会向网易云/LRCLIB发送曲名、歌手及访问IP；关闭不再请求。",
+                20,
+                654,
+                590,
+                40,
+            )?;
+            result.check(
+                PLAYING_ONLY,
+                "仅播放时显示（不勾选则暂停仍保留）",
+                20,
+                698,
+                580,
+            )?;
+            result.label(451, "亮度控制目标", 20, 742, 280, 22)?;
+            result.combo(BRIGHTNESS_TARGET, 20, 768, 280)?;
+            for item in ["控制中心所在屏幕", "内置屏幕"] {
+                send(
+                    result.control(BRIGHTNESS_TARGET),
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(wide(item).as_ptr() as isize),
+                );
+            }
+            result.label(452, "物理目标（多个物理屏时需指定）", 320, 742, 280, 22)?;
+            result.combo(PHYSICAL, 320, 768, 280)?;
+            send(
+                result.control(PHYSICAL),
+                CB_ADDSTRING,
+                WPARAM(0),
+                LPARAM(wide("自动（仅单物理目标）").as_ptr() as isize),
+            );
+            for i in 1..=32 {
+                send(
+                    result.control(PHYSICAL),
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(wide(&format!("物理目标 {i}")).as_ptr() as isize),
+                );
+            }
+            result.button(BRIGHTNESS_REPROBE, "重新检测亮度", 20, 808, 180)?;
+            result.label(
+                453,
+                "固定应用（最多16个；在前，按保存顺序）",
+                20,
+                854,
+                580,
+                22,
+            )?;
+            result.combo(PINS, 20, 880, 580)?;
+            result.button(PIN_UP, "前移", 20, 922, 100)?;
+            result.button(PIN_DOWN, "后移", 130, 922, 100)?;
+            result.button(PIN_REMOVE, "取消固定", 240, 922, 140)?;
+            result.label(454, "从运行应用添加固定项", 20, 968, 580, 22)?;
+            result.combo(RUNNING, 20, 994, 580)?;
+            result.button(PIN_ADD_RUNNING, "固定所选运行应用", 20, 1036, 220)?;
+            result.button(PIN_ADD_FILE, "选择 EXE/快捷方式…", 260, 1036, 250)?;
+            result.label(
+                455,
+                "岛可见边距 DIP（左,上,右,下；透明留白校准）",
+                20,
+                1082,
+                580,
+                22,
+            )?;
+            result.edit(INSETS, "0,0,0,0", 20, 1108, 580)?;
+            result.controls.get_mut(&STATUS).unwrap().rect.1 = 1152;
+            result.controls.get_mut(&STATUS).unwrap().rect.3 = 180;
+            for id in [SAVE, RELOAD, QUIT] {
+                result.controls.get_mut(&id).unwrap().rect.1 = 1344;
+            }
             result.populate(config, true);
             let (work, _) = super::desktop::work_area(Some(hwnd));
             let width = daozai_cc_core::layout::px(650., dpi).min(work.w);
@@ -274,9 +364,40 @@ impl Settings {
                 (PROCESS, config.island.process_hint.clone()),
                 (X, config.island.offset_x.to_string()),
                 (Y, config.island.offset_y.to_string()),
+                (
+                    INSETS,
+                    config.island.insets.map(|v| v.to_string()).join(","),
+                ),
             ] {
                 let _ = SetWindowTextW(self.control(id), PCWSTR(wide(&text).as_ptr()));
             }
+            self.set_check(MUSIC_ENABLED, config.music.enabled);
+            self.set_check(LYRICS, config.music.lyrics_enabled);
+            self.set_check(PLAYING_ONLY, config.music.playing_only);
+            send(
+                self.control(BRIGHTNESS_TARGET),
+                CB_SETCURSEL,
+                WPARAM(usize::from(
+                    config.brightness.target == daozai_cc_core::config::BrightnessScreen::Internal,
+                )),
+                LPARAM(0),
+            );
+            send(
+                self.control(PHYSICAL),
+                CB_SETCURSEL,
+                WPARAM(config.brightness.physical_index.map(|i| i + 1).unwrap_or(0)),
+                LPARAM(0),
+            );
+            send(self.control(PINS), CB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            for pin in &config.apps.pinned {
+                send(
+                    self.control(PINS),
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(wide(&pin.name).as_ptr() as isize),
+                );
+            }
+            send(self.control(PINS), CB_SETCURSEL, WPARAM(0), LPARAM(0));
             self.set_check(ENABLED, config.notifications.enabled);
             self.set_check(CORNER, config.hot_corner.enabled);
             self.set_check(SUPPRESS, config.notifications.hide_native_toasts);
@@ -331,8 +452,58 @@ impl Settings {
         c.island.offset_y = title(self.control(Y))
             .parse()
             .map_err(|_| "垂直偏移不是整数")?;
+        c.music.enabled = self.checked(MUSIC_ENABLED);
+        c.music.lyrics_enabled = self.checked(LYRICS);
+        c.music.playing_only = self.checked(PLAYING_ONLY);
+        c.brightness.target = if self.selected(BRIGHTNESS_TARGET) == Some(1) {
+            daozai_cc_core::config::BrightnessScreen::Internal
+        } else {
+            daozai_cc_core::config::BrightnessScreen::Current
+        };
+        c.brightness.physical_index = self.selected(PHYSICAL).and_then(|i| i.checked_sub(1));
+        let insets: Vec<u32> = title(self.control(INSETS))
+            .split(',')
+            .map(|n| n.trim().parse::<u32>())
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|_| "边距格式应为 左,上,右,下 四个非负整数")?;
+        c.island.insets = insets.try_into().map_err(|_| "边距必须有四个数字")?;
         c.validate()?;
         Ok(c)
+    }
+    pub fn selected(&self, id: u16) -> Option<usize> {
+        usize::try_from(unsafe { send(self.control(id), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 })
+            .ok()
+    }
+    pub fn selected_pin(&self) -> Option<usize> {
+        self.selected(PINS)
+    }
+    pub fn select_pin(&self, index: usize) {
+        unsafe {
+            send(self.control(PINS), CB_SETCURSEL, WPARAM(index), LPARAM(0));
+        }
+    }
+    pub fn selected_running(&self) -> Option<&daozai_cc_core::model::App> {
+        self.selected(RUNNING).and_then(|i| self.running.get(i))
+    }
+    pub fn running_apps(&mut self, apps: &[daozai_cc_core::model::App]) {
+        self.running = apps
+            .iter()
+            .filter(|a| !a.windows.is_empty())
+            .take(256)
+            .cloned()
+            .collect();
+        unsafe {
+            send(self.control(RUNNING), CB_RESETCONTENT, WPARAM(0), LPARAM(0));
+            for app in &self.running {
+                send(
+                    self.control(RUNNING),
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(wide(&app.name).as_ptr() as isize),
+                );
+            }
+            send(self.control(RUNNING), CB_SETCURSEL, WPARAM(0), LPARAM(0));
+        }
     }
     pub fn status(&self, text: &str) {
         if self.status_text.borrow().as_str() == text {
@@ -409,7 +580,7 @@ impl Settings {
             );
             let mut client = RECT::default();
             GetClientRect(self.hwnd, &mut client)?;
-            let max_scroll = (scale(812) - client.bottom).max(0);
+            let max_scroll = (scale(1400) - client.bottom).max(0);
             self.scroll = self.scroll.clamp(0, max_scroll);
             SetScrollInfo(
                 self.hwnd,
@@ -418,7 +589,7 @@ impl Settings {
                     cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
                     fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
                     nMin: 0,
-                    nMax: scale(812),
+                    nMax: scale(1400),
                     nPage: client.bottom.max(1) as u32,
                     nPos: self.scroll,
                     ..Default::default()
@@ -493,3 +664,8 @@ impl Drop for Settings {
 // 主要修改内容：隐藏开关不再由测试资格锁定；通知时长/右上角等待改直白中文，增加日志入口和完整路径状态空间。
 // 修改目的：日常配置可理解、可直接开关和排障。
 // 完成后简述：3～30 秒默认 5、悬停暂停保持，支持滚动和 DPI。
+
+// 编号：4：修改
+// 主要修改内容：音乐/默认歌词与出网说明、固定管理、亮度目标/重探、可见边距和0秒永久通知。
+// 修改目的：0.1.4 功能均可设置，不要求改源码。
+// 完成后简述：滚动DPI布局；图标总数仍1～10，固定16项上限。

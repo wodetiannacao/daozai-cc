@@ -117,3 +117,110 @@ mod tests {
 // 编号：1：新增
 // 主要修改内容：建立应用聚合模型及最近激活排序。
 // 修改目的：显示实际运行应用，避免固定钉选及失效窗口残留。
+
+/// 固定项先占位，最近应用只填未认领身份；离线固定项不占用伪造窗口。
+pub fn merge_pinned(pins: &[crate::config::PinnedApp], recent: Vec<App>) -> Vec<App> {
+    let mut claimed = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    for pin in pins.iter().take(16) {
+        let matching: Vec<_> = recent
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| pin_matches(pin, app))
+            .collect();
+        let mut app = App {
+            key: format!("pin:{}", pin.id),
+            name: pin.name.clone(),
+            exe: pin.exe.clone(),
+            aumid: pin.aumid.clone(),
+            ..Default::default()
+        };
+        for (index, running) in matching {
+            if claimed.insert(index) {
+                app.windows
+                    .extend(running.windows.iter().take(64 - app.windows.len()).cloned());
+                app.active |= running.active;
+                if app.exe.is_empty() {
+                    app.exe = running.exe.clone();
+                }
+            }
+        }
+        result.push(app);
+    }
+    result.extend(
+        recent
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !claimed.contains(i))
+            .map(|(_, a)| a),
+    );
+    result
+}
+pub fn pin_matches(pin: &crate::config::PinnedApp, app: &App) -> bool {
+    if !pin.aumid.is_empty() && !app.aumid.is_empty() {
+        pin.aumid.eq_ignore_ascii_case(&app.aumid)
+    } else {
+        !pin.exe.is_empty()
+            && !app.exe.is_empty()
+            && normalize_exe(&pin.exe) == normalize_exe(&app.exe)
+    }
+}
+pub fn normalize_exe(path: &str) -> String {
+    path.replace('/', "\\")
+        .trim_start_matches("\\\\?\\")
+        .to_lowercase()
+}
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    use crate::config::{LaunchKind, PinnedApp};
+    #[test]
+    fn fixed_order_dedup_and_offline_items_survive_mru() {
+        let p = |id: &str, exe: &str| PinnedApp {
+            id: id.into(),
+            name: id.into(),
+            exe: exe.into(),
+            aumid: String::new(),
+            launch_kind: LaunchKind::Exe,
+            launch_target: exe.into(),
+            arguments: String::new(),
+        };
+        let pins = vec![p("a", r"C:\Apps\A.exe"), p("b", r"D:\B.exe")];
+        let a = App {
+            key: "run-a".into(),
+            exe: r"c:\apps\a.EXE".into(),
+            windows: vec![AppWindow {
+                handle: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let other = App {
+            key: "other".into(),
+            exe: r"D:\Other\A.exe".into(),
+            ..Default::default()
+        };
+        let merged = merge_pinned(&pins, vec![other.clone(), a]);
+        assert_eq!(
+            merged.iter().map(|a| a.key.as_str()).collect::<Vec<_>>(),
+            ["pin:a", "pin:b", "other"]
+        );
+        assert_eq!(merged[0].windows.len(), 1);
+        assert!(merged[1].windows.is_empty());
+        assert_eq!(merge_pinned(&pins, vec![]).len(), 2);
+        let mut p = pins[0].clone();
+        p.aumid = "Package!One".into();
+        assert!(!pin_matches(
+            &p,
+            &App {
+                aumid: "Package!Two".into(),
+                exe: p.exe.clone(),
+                ..other
+            }
+        ));
+    }
+}
+// 编号：2：修改
+// 主要修改内容：固定顺序/离线占位、完整身份去重与 MRU 合并。
+// 修改目的：实现 3B，固定项不随激活重排，不按同名 EXE 错配。
+// 完成后简述：16 项固定与原运行上限共用图标模型，Linux 覆盖排序/去重。

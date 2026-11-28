@@ -10,10 +10,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
 use windows::{
     Devices::Radios::*,
-    Media::Control::*,
     Networking::Connectivity::*,
     System::Power::*,
     Win32::{
@@ -38,6 +36,8 @@ pub struct Snapshot {
     pub muted: bool,
     pub audio_device: String,
     pub brightness: Option<f32>,
+    pub brightness_name: String,
+    pub brightness_detail: String,
     pub brightness_monitor: isize,
     pub brightness_revision: u64,
     pub media_title: String,
@@ -62,7 +62,6 @@ pub enum Command {
     Volume(f32),
     Mute(bool),
     Brightness(isize, f32),
-    Media(u8),
     Wake,
     Stop,
 }
@@ -79,6 +78,9 @@ pub struct Backend {
     monitor: Arc<AtomicIsize>,
     dragging: Arc<AtomicBool>,
     brightness_mail: Arc<Mutex<BrightnessMail>>,
+    brightness_options: Arc<Mutex<daozai_cc_core::config::Brightness>>,
+    reprobe: Arc<AtomicBool>,
+    probe_once: Arc<AtomicBool>,
     started: Instant,
 }
 struct BrightnessMail {
@@ -109,6 +111,13 @@ impl Backend {
         let worker_dragging = dragging.clone();
         let brightness_mail = Arc::new(Mutex::new(BrightnessMail::default()));
         let mail = brightness_mail.clone();
+        let brightness_options =
+            Arc::new(Mutex::new(daozai_cc_core::config::Brightness::default()));
+        let options = brightness_options.clone();
+        let reprobe = Arc::new(AtomicBool::new(false));
+        let invalidate = reprobe.clone();
+        let probe_once = Arc::new(AtomicBool::new(false));
+        let probe = probe_once.clone();
         let started = Instant::now();
         let worker = thread::spawn(move || {
             if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
@@ -117,7 +126,6 @@ impl Backend {
             }
             let mut counters = Counters::default();
             let mut snapshot = Snapshot::default();
-            let mut artwork = MediaCache::default();
             let mut last_hardware = Instant::now() - Duration::from_secs(60);
             let mut next_sample = Instant::now();
             let mut brightness_control = BrightnessControl::default();
@@ -142,6 +150,12 @@ impl Backend {
                         .recv()
                         .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
                 };
+                if invalidate.swap(false, Ordering::AcqRel) {
+                    brightness_control = BrightnessControl::default();
+                    last_hardware = Instant::now() - Duration::from_secs(60);
+                }
+                brightness_control.options =
+                    options.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let mut refresh = false;
                 let mut hardware = false;
                 let mut work = Vec::with_capacity(17);
@@ -169,9 +183,6 @@ impl Backend {
                         Command::Wake | Command::Brightness(_, _) => {}
                         command => {
                             hardware |= matches!(command, Command::Wifi(_) | Command::Bluetooth(_));
-                            if matches!(command, Command::Media(_)) {
-                                artwork = MediaCache::default();
-                            }
                             refresh = true;
                             if let Err(error) = execute(command) {
                                 let _ = events.send(Event::Error(error.to_string()));
@@ -188,12 +199,24 @@ impl Backend {
                 };
                 if let Some((revision, (monitor, level))) = due {
                     if monitor == target.load(Ordering::Acquire) {
-                        match brightness_control.write(HMONITOR(monitor as *mut _), level) {
+                        let options_now = options.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if brightness_control.options != options_now {
+                            brightness_control = BrightnessControl {
+                                options: options_now,
+                                ..Default::default()
+                            };
+                        }
+                        match brightness_control.write(HMONITOR(monitor as *mut _), level, || {
+                            target.load(Ordering::Acquire) == monitor
+                                && mail.lock().unwrap_or_else(|e| e.into_inner()).revision
+                                    == revision
+                        }) {
                             Ok(()) => {
                                 snapshot.brightness = Some(level);
                                 snapshot.brightness_monitor = monitor;
                                 snapshot.brightness_revision = revision;
                             }
+                            Err(error) if error.code() == E_ABORT => {}
                             Err(error) => {
                                 snapshot.brightness = None;
                                 snapshot.brightness_revision = revision;
@@ -218,13 +241,22 @@ impl Backend {
                     .values
                     .deadline()
                     .is_some();
+                let probe_now = probe.swap(false, Ordering::AcqRel);
                 if !visible.load(Ordering::Acquire) {
+                    if probe_now {
+                        let monitor = target.load(Ordering::Acquire);
+                        snapshot.brightness =
+                            brightness_control.read(HMONITOR(monitor as *mut _)).ok();
+                        snapshot.brightness_monitor = monitor;
+                        snapshot.brightness_name = brightness_control.name.clone();
+                        snapshot.brightness_detail = brightness_control.detail.clone();
+                        let _ = events.send(Event::Snapshot(Box::new(snapshot.clone())));
+                    }
                     snapshot = Snapshot::default();
-                    artwork = MediaCache::default();
                     counters = Counters::default();
                     last_hardware = Instant::now() - Duration::from_secs(60);
                     if !pending {
-                        brightness_control = BrightnessControl::default();
+                        brightness_control.target = None;
                     }
                     continue;
                 }
@@ -254,7 +286,6 @@ impl Backend {
                     hardware,
                     hardware && read_brightness,
                     &snapshot,
-                    &mut artwork,
                     &mut brightness_control,
                 );
                 if hardware && read_brightness {
@@ -289,8 +320,43 @@ impl Backend {
             monitor,
             dragging,
             brightness_mail,
+            brightness_options,
+            reprobe,
+            probe_once,
             started,
         }
+    }
+    pub fn configure_brightness(&self, options: daozai_cc_core::config::Brightness) {
+        let mut old = self
+            .brightness_options
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *old != options {
+            *old = options;
+            drop(old);
+            self.invalidate_brightness(false);
+        }
+    }
+    pub fn reprobe(&self) {
+        self.invalidate_brightness(true);
+    }
+    pub fn topology_changed(&self) {
+        self.invalidate_brightness(false);
+    }
+    fn invalidate_brightness(&self, once: bool) {
+        let mut mail = self
+            .brightness_mail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        mail.values.clear();
+        mail.revision = mail.revision.wrapping_add(1);
+        mail.settle_until = 0;
+        drop(mail);
+        self.reprobe.store(true, Ordering::Release);
+        if once {
+            self.probe_once.store(true, Ordering::Release);
+        }
+        let _ = self.tx.try_send(Command::Wake);
     }
     pub fn set_drag(&self, dragging: bool) {
         self.dragging.store(dragging, Ordering::Release);
@@ -343,12 +409,6 @@ impl Backend {
         self.tx.try_send(command).is_ok()
     }
 }
-#[derive(Default)]
-struct MediaCache {
-    key: String,
-    image: Option<super::icons::Bitmap>,
-}
-
 impl Drop for Backend {
     fn drop(&mut self) {
         // 通道有界；正常退出停止新请求。硬件调用卡住时不能阻塞界面退出。
@@ -419,21 +479,6 @@ fn execute(command: Command) -> Result<()> {
         },
         Command::Mute(muted) => unsafe { volume()?.SetMute(muted, std::ptr::null()) },
         Command::Brightness(_, _) | Command::Wake => Ok(()),
-        Command::Media(action) => {
-            let session = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?
-                .join()?
-                .GetCurrentSession()?;
-            let result = match action {
-                0 => session.TrySkipPreviousAsync()?.join()?,
-                1 => session.TryTogglePlayPauseAsync()?.join()?,
-                _ => session.TrySkipNextAsync()?.join()?,
-            };
-            if result {
-                Ok(())
-            } else {
-                Err(failed("当前播放器不支持此操作"))
-            }
-        }
         _ => Ok(()),
     }
 }
@@ -444,7 +489,6 @@ fn query(
     hardware: bool,
     brightness: bool,
     previous: &Snapshot,
-    artwork: &mut MediaCache,
     brightness_control: &mut BrightnessControl,
 ) -> Snapshot {
     // 只沿用低频硬件字段；快速 API 失败时必须回到未知，不能把旧音量/电量冒充当前值。
@@ -457,6 +501,8 @@ fn query(
             .then_some(previous.brightness)
             .flatten(),
         brightness_revision: previous.brightness_revision,
+        brightness_name: previous.brightness_name.clone(),
+        brightness_detail: previous.brightness_detail.clone(),
         ..Default::default()
     };
     if hardware {
@@ -541,54 +587,8 @@ fn query(
     if brightness {
         s.brightness = brightness_control.read(HMONITOR(monitor as *mut _)).ok();
     }
-    s.media_available = false;
-    s.media_art = None;
-    s.media_title.clear();
-    s.media_source.clear();
-    s.media_position = 0.;
-    s.media_duration = 0.;
-    s.media_playing = false;
-    if let Ok(session) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .and_then(|o| o.join())
-        .and_then(|m| m.GetCurrentSession())
-    {
-        s.media_available = true;
-        s.media_source = session
-            .SourceAppUserModelId()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if let Ok(info) = session.GetPlaybackInfo() {
-            s.media_playing = info.PlaybackStatus().ok()
-                == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-        }
-        if let Ok(props) = session.TryGetMediaPropertiesAsync().and_then(|o| o.join()) {
-            s.media_title = props.Title().map(|t| t.to_string()).unwrap_or_default();
-            let key = format!(
-                "{}\0{}\0{}\0{}",
-                s.media_source,
-                s.media_title,
-                props.Artist().unwrap_or_default(),
-                props.AlbumTitle().unwrap_or_default()
-            );
-            if artwork.key != key || artwork.image.is_none() && hardware {
-                artwork.key = key;
-                artwork.image = props.Thumbnail().and_then(super::icons::stream_image).ok();
-            }
-            s.media_art = artwork.image.clone();
-        }
-        if let Ok(timeline) = session.GetTimelineProperties() {
-            let start = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
-            s.media_position = (timeline.Position().map(|t| t.Duration).unwrap_or(start) - start)
-                as f32
-                / 10_000_000.;
-            s.media_duration = (timeline.EndTime().map(|t| t.Duration).unwrap_or(start) - start)
-                as f32
-                / 10_000_000.;
-        }
-    }
-    if !s.media_available {
-        *artwork = MediaCache::default();
-    }
+    s.brightness_name = brightness_control.name.clone();
+    s.brightness_detail = brightness_control.detail.clone();
 
     s
 }
@@ -763,7 +763,12 @@ struct Physical(Vec<PHYSICAL_MONITOR>);
 impl Drop for Physical {
     fn drop(&mut self) {
         unsafe {
-            let _ = DestroyPhysicalMonitors(&self.0);
+            for monitor in &self.0 {
+                let handle = monitor.hPhysicalMonitor;
+                if !handle.is_invalid() {
+                    let _ = DestroyPhysicalMonitor(handle);
+                }
+            }
         }
     }
 }
@@ -774,20 +779,24 @@ fn physical(monitor: HMONITOR) -> Result<Physical> {
         if count == 0 || count > 32 {
             return Err(failed("显示器不支持硬件亮度"));
         }
-        let mut monitors = vec![PHYSICAL_MONITOR::default(); count as usize];
-        GetPhysicalMonitorsFromHMONITOR(monitor, &mut monitors)?;
-        Ok(Physical(monitors))
+        let mut monitors = Physical(vec![PHYSICAL_MONITOR::default(); count as usize]);
+        GetPhysicalMonitorsFromHMONITOR(monitor, &mut monitors.0)?;
+        Ok(monitors)
     }
 }
 #[derive(Default)]
 struct BrightnessControl {
     monitor: isize,
     target: Option<BrightnessTarget>,
+    options: daozai_cc_core::config::Brightness,
+    failed_at: Option<Instant>,
+    name: String,
+    detail: String,
 }
 enum BrightnessTarget {
     Wmi {
         service: IWbemServices,
-        instance: String,
+        reading_path: BSTR,
         path: BSTR,
         input: IWbemClassObject,
         last: u8,
@@ -795,35 +804,76 @@ enum BrightnessTarget {
     Ddc {
         monitors: Physical,
         ranges: Vec<(usize, u32, u32, u32)>,
+        vcp: bool,
     },
 }
 impl BrightnessControl {
-    fn read(&mut self, monitor: HMONITOR) -> Result<f32> {
+    fn prepare(&mut self, monitor: HMONITOR) -> Result<()> {
         if self.monitor != monitor.0 as isize {
             self.monitor = monitor.0 as isize;
             self.target = None;
+            self.failed_at = None;
         }
-        if self.target.is_none() {
-            self.target = Some(BrightnessTarget::open(monitor)?);
+        if self.target.is_some() {
+            return Ok(());
+        }
+        if self
+            .failed_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        {
+            return Err(failed(&self.detail));
+        }
+        self.name.clear();
+        let opened = super::display::select(monitor, self.options.target).and_then(|target| {
+            self.name = target.name.clone();
+            BrightnessTarget::open(&target, self.options.physical_index)
+        });
+        match opened {
+            Ok(target) => {
+                self.detail = match &target {
+                    BrightnessTarget::Wmi { .. } => "WMI 内屏背光",
+                    BrightnessTarget::Ddc { vcp: true, .. } => "DDC/CI VCP 0x10",
+                    _ => "DDC/CI 硬件亮度",
+                }
+                .into();
+                self.target = Some(target);
+                self.failed_at = None;
+                Ok(())
+            }
+            Err(e) => {
+                self.detail = e.message();
+                self.failed_at = Some(Instant::now());
+                Err(e)
+            }
+        }
+    }
+    fn read(&mut self, monitor: HMONITOR) -> Result<f32> {
+        let cached = self.target.is_some() && self.monitor == monitor.0 as isize;
+        self.prepare(monitor)?;
+        if !cached {
             return self.target.as_ref().unwrap().cached();
         }
         let result = self.target.as_mut().unwrap().read();
-        if result.is_err() {
+        if let Err(e) = &result {
+            self.detail = e.message();
             self.target = None;
+            self.failed_at = Some(Instant::now());
         }
         result
     }
-    fn write(&mut self, monitor: HMONITOR, level: f32) -> Result<()> {
-        if self.monitor != monitor.0 as isize {
-            self.monitor = monitor.0 as isize;
-            self.target = None;
+    fn write(&mut self, monitor: HMONITOR, level: f32, valid: impl Fn() -> bool) -> Result<()> {
+        if !valid() {
+            return Err(Error::from_hresult(E_ABORT));
         }
-        if self.target.is_none() {
-            self.target = Some(BrightnessTarget::open(monitor)?);
+        self.prepare(monitor)?;
+        if !valid() {
+            return Err(Error::from_hresult(E_ABORT));
         }
         let result = self.target.as_mut().unwrap().write(level);
-        if result.is_err() {
+        if let Err(e) = &result {
+            self.detail = e.message();
             self.target = None;
+            self.failed_at = Some(Instant::now());
         }
         result
     }
@@ -840,30 +890,59 @@ impl BrightnessTarget {
                 .ok_or_else(|| failed("没有有效的亮度范围")),
         }
     }
-    fn open(monitor: HMONITOR) -> Result<Self> {
-        if let Ok(wmi) = Self::open_wmi(monitor) {
-            return Ok(wmi);
-        }
-        let monitors = physical(monitor)?;
-        let mut ranges = Vec::new();
-        for (index, display) in monitors.0.iter().enumerate() {
-            let (mut low, mut current, mut high) = (0, 0, 0);
-            if unsafe {
-                GetMonitorBrightness(display.hPhysicalMonitor, &mut low, &mut current, &mut high)
-            } != 0
-                && high > low
-            {
-                ranges.push((index, low, high, current));
+    fn open(target: &super::display::Target, physical_index: Option<usize>) -> Result<Self> {
+        let wmi_error = if target.internal {
+            match Self::open_wmi(target) {
+                Ok(wmi) => return Ok(wmi),
+                Err(e) => Some(e.message()),
             }
+        } else {
+            None
+        };
+        let monitors = physical(HMONITOR(target.monitor as *mut _)).map_err(|e| {
+            failed(&format!(
+                "{}；DDC 枚举失败：{}",
+                wmi_error.as_deref().unwrap_or("外接屏"),
+                e.code()
+            ))
+        })?;
+        let index = match physical_index {
+            Some(i) if i < monitors.0.len() => i,
+            None if monitors.0.len() == 1 => 0,
+            _ => return Err(failed("多个物理目标或编号失效，请在设置明确选择物理目标")),
+        };
+        let handle = monitors.0[index].hPhysicalMonitor;
+        let (mut low, mut current, mut high) = (0, 0, 0);
+        if unsafe { GetMonitorBrightness(handle, &mut low, &mut current, &mut high) } != 0
+            && high > low
+            && current >= low
+            && current <= high
+        {
+            return Ok(Self::Ddc {
+                monitors,
+                ranges: vec![(index, low, high, current)],
+                vcp: false,
+            });
         }
-        if ranges.is_empty() {
-            return Err(failed("当前显示器不支持 WMI 背光或 DDC/CI"));
+        if unsafe {
+            GetVCPFeatureAndVCPFeatureReply(handle, 0x10, None, &mut current, Some(&mut high))
+        } != 0
+            && high > 0
+            && current <= high
+        {
+            return Ok(Self::Ddc {
+                monitors,
+                ranges: vec![(index, 0, high, current)],
+                vcp: true,
+            });
         }
-        Ok(Self::Ddc { monitors, ranges })
+        Err(failed(&format!(
+            "{}；DDC/CI 无响应或范围无效，请检查显示器菜单/连接线",
+            wmi_error.as_deref().unwrap_or("外接屏不提供 WMI 背光")
+        )))
     }
-    fn open_wmi(monitor: HMONITOR) -> Result<Self> {
+    fn open_wmi(target: &super::display::Target) -> Result<Self> {
         unsafe {
-            let instance = monitor_instance(monitor)?;
             let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
             let service = locator.ConnectServer(
                 &BSTR::from("ROOT\\WMI"),
@@ -884,8 +963,27 @@ impl BrightnessTarget {
                 None,
                 EOAC_NONE,
             )?;
-            let object = wmi_object(&service, "WmiMonitorBrightnessMethods", &instance)?;
-            let path = BSTR::try_from(&property(&object, w!("__PATH"))?)?;
+            let readings = wmi_objects(&service, "WmiMonitorBrightness")?;
+            let methods = wmi_objects(&service, "WmiMonitorBrightnessMethods")?;
+            let paired: Vec<_> = readings
+                .into_iter()
+                .filter(|(name, _)| methods.iter().any(|(m, _)| m == name))
+                .collect();
+            let names: Vec<_> = paired.iter().map(|(name, _)| name.clone()).collect();
+            let selected = &paired[daozai_cc_core::brightness::select(
+                &names,
+                &target.instance,
+                target.internal,
+            )
+            .ok_or_else(|| failed("WMI 实例未匹配或存在多个活动实例；请重新检测"))?];
+            let instance = selected.0.clone();
+            let reading_path = BSTR::try_from(&property(&selected.1, w!("__PATH"))?)?;
+            let object = &methods
+                .iter()
+                .find(|(name, _)| name == &instance)
+                .unwrap()
+                .1;
+            let path = BSTR::try_from(&property(object, w!("__PATH"))?)?;
             let mut class = None;
             service.GetObject(
                 &BSTR::from("WmiMonitorBrightnessMethods"),
@@ -907,7 +1005,7 @@ impl BrightnessTarget {
             input.Put(w!("Timeout"), 0, &VARIANT::from(0u32), 0)?;
             let mut target = Self::Wmi {
                 service,
-                instance,
+                reading_path,
                 path,
                 input,
                 last: 255,
@@ -920,11 +1018,19 @@ impl BrightnessTarget {
         match self {
             Self::Wmi {
                 service,
-                instance,
+                reading_path,
                 last,
                 ..
             } => unsafe {
-                let object = wmi_object(service, "WmiMonitorBrightness", instance)?;
+                let mut object = None;
+                service.GetObject(
+                    reading_path,
+                    WBEM_GENERIC_FLAG_TYPE(0),
+                    None,
+                    Some(&mut object),
+                    None,
+                )?;
+                let object = object.ok_or_else(|| failed("WMI 背光实例已断开"))?;
                 let value = u32::try_from(&property(&object, w!("CurrentBrightness"))?)?;
                 if value > 100 {
                     return Err(failed("背光返回无效范围"));
@@ -932,19 +1038,35 @@ impl BrightnessTarget {
                 *last = value as u8;
                 Ok(value as f32 / 100.)
             },
-            Self::Ddc { monitors, ranges } => {
+            Self::Ddc {
+                monitors,
+                ranges,
+                vcp,
+            } => {
                 let mut result = None;
                 for (index, low, high, last) in ranges {
                     let mut current = 0;
                     if unsafe {
-                        GetMonitorBrightness(
-                            monitors.0[*index].hPhysicalMonitor,
-                            low,
-                            &mut current,
-                            high,
-                        )
+                        if *vcp {
+                            GetVCPFeatureAndVCPFeatureReply(
+                                monitors.0[*index].hPhysicalMonitor,
+                                0x10,
+                                None,
+                                &mut current,
+                                Some(high),
+                            )
+                        } else {
+                            GetMonitorBrightness(
+                                monitors.0[*index].hPhysicalMonitor,
+                                low,
+                                &mut current,
+                                high,
+                            )
+                        }
                     } != 0
                         && *high > *low
+                        && current >= *low
+                        && current <= *high
                     {
                         *last = current;
                         result.get_or_insert(
@@ -952,7 +1074,7 @@ impl BrightnessTarget {
                         );
                     }
                 }
-                result.ok_or_else(|| failed("DDC/CI 亮度读取失败"))
+                result.ok_or_else(|| failed("DDC/CI 无响应或返回无效亮度范围"))
             }
         }
     }
@@ -988,7 +1110,11 @@ impl BrightnessTarget {
                 *last = percent;
                 Ok(())
             },
-            Self::Ddc { monitors, ranges } => {
+            Self::Ddc {
+                monitors,
+                ranges,
+                vcp,
+            } => {
                 for (index, low, high, last) in ranges {
                     let native =
                         *low + ((*high - *low) as f32 * level.clamp(0., 1.)).round() as u32;
@@ -996,8 +1122,13 @@ impl BrightnessTarget {
                         continue;
                     }
                     // 使用探测时缓存的范围，只 Set，不在每次拖动写之前/之后 Get。
-                    if unsafe { SetMonitorBrightness(monitors.0[*index].hPhysicalMonitor, native) }
-                        == 0
+                    if unsafe {
+                        if *vcp {
+                            SetVCPFeature(monitors.0[*index].hPhysicalMonitor, 0x10, native)
+                        } else {
+                            SetMonitorBrightness(monitors.0[*index].hPhysicalMonitor, native)
+                        }
+                    } == 0
                     {
                         return Err(failed("DDC/CI 拒绝亮度写入"));
                     }
@@ -1014,54 +1145,7 @@ unsafe fn property(object: &IWbemClassObject, name: PCWSTR) -> Result<VARIANT> {
     object.Get(name, 0, &mut value, None, None)?;
     Ok(value)
 }
-fn monitor_instance(monitor: HMONITOR) -> Result<String> {
-    unsafe {
-        let mut info = MONITORINFOEXW {
-            monitorInfo: MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info as *mut _ as *mut MONITORINFO).as_bool() {
-            return Err(Error::from_thread());
-        }
-        let mut device = DISPLAY_DEVICEW {
-            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
-            ..Default::default()
-        };
-        if !EnumDisplayDevicesW(
-            PCWSTR(info.szDevice.as_ptr()),
-            0,
-            &mut device,
-            EDD_GET_DEVICE_INTERFACE_NAME,
-        )
-        .as_bool()
-        {
-            return Err(Error::from_thread());
-        }
-        let id = String::from_utf16_lossy(
-            &device.DeviceID[..device
-                .DeviceID
-                .iter()
-                .position(|c| *c == 0)
-                .unwrap_or(device.DeviceID.len())],
-        )
-        .to_lowercase()
-        .replace('#', "\\");
-        let id = id
-            .trim_start_matches("\\\\?\\")
-            .split("\\{")
-            .next()
-            .unwrap_or("")
-            .to_string();
-        if id.is_empty() {
-            return Err(failed("无法匹配内屏标识"));
-        }
-        Ok(id)
-    }
-}
-fn wmi_object(service: &IWbemServices, class: &str, instance: &str) -> Result<IWbemClassObject> {
+fn wmi_objects(service: &IWbemServices, class: &str) -> Result<Vec<(String, IWbemClassObject)>> {
     unsafe {
         let query = service.ExecQuery(
             &BSTR::from("WQL"),
@@ -1069,6 +1153,7 @@ fn wmi_object(service: &IWbemServices, class: &str, instance: &str) -> Result<IW
             WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
             None,
         )?;
+        let mut result = Vec::new();
         for _ in 0..16 {
             let mut objects = [None];
             let mut count = 0;
@@ -1079,22 +1164,22 @@ fn wmi_object(service: &IWbemServices, class: &str, instance: &str) -> Result<IW
             let Some(object) = objects[0].take() else {
                 break;
             };
+            if property(&object, w!("Active"))
+                .and_then(|v| bool::try_from(&v))
+                .ok()
+                != Some(true)
+            {
+                continue;
+            }
             let name = BSTR::try_from(&property(&object, w!("InstanceName"))?)?
                 .to_string()
                 .to_lowercase();
-            let normalized = name
-                .rsplit_once('_')
-                .filter(|(_, suffix)| suffix.chars().all(|c| c.is_ascii_digit()))
-                .map(|(s, _)| s)
-                .unwrap_or(&name);
-            if normalized == instance {
-                return Ok(object);
-            }
+            let normalized = daozai_cc_core::brightness::wmi_name(&name);
+            result.push((normalized, object));
         }
-        Err(failed("没有与目标显示器匹配的 WMI 背光"))
+        Ok(result)
     }
 }
-
 // 编号：1：新增
 // 主要修改内容：实现异步系统控制、Wi-Fi/蓝牙、Core Audio、SMTC、WMI/DDC、真实电池/网络/省电状态。
 // 修改目的：提供全部面板功能，不使用虚构数据或电源计划替代系统省电模式；硬件调用不阻塞 UI。
@@ -1108,3 +1193,8 @@ fn wmi_object(service: &IWbemServices, class: &str, instance: &str) -> Result<IW
 // 主要修改内容：亮度容量一邮箱去抖/限速、700ms 稳定期、拖动暂停读取、快照修订号过滤与 WMI/DDC 对象缓存。
 // 修改目的：避免每 60ms Get+Set、重复枚举及旧硬件结果导致频闪和滑块回跳。
 // 完成后简述：250ms 静默后写、至少 350ms 间隔；跨屏取消旧目标，不沿用旧亮度；隐藏且无待写值时释放句柄并阻塞。
+
+// 编号：4：修改
+// 主要修改内容：媒体移至独立事件服务；亮度拓扑/内屏唯一实例回退、明确物理目标、VCP及60秒失败缓存。
+// 修改目的：修复内屏匹配失败，显示真实原因，外屏绝不暗调内屏。
+// 完成后简述：保留250/350/700ms与拖动暂停，重探取消旧待写，隐藏释放句柄。

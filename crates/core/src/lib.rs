@@ -1,10 +1,13 @@
 //! 与操作系统无关的配置、布局、应用排序和通知队列。
+pub mod activation;
+pub mod brightness;
 pub mod cache;
 pub mod config;
 pub mod devices;
 pub mod interaction;
 pub mod island;
 pub mod layout;
+pub mod lyrics;
 pub mod model;
 pub mod notifications;
 pub mod runtime;
@@ -34,3 +37,8 @@ pub mod toast_payload;
 // 主要修改内容：导出二级页代次及 toast 纯识别规则。
 // 修改目的：五项修复可做跨平台回归。
 // 完成后简述：核心不引入 Windows 依赖。
+
+// 编号：6：修改
+// 主要修改内容：导出亮度匹配、通知激活身份及歌词时间轴。
+// 修改目的：0.1.4关键策略可跨平台回归。
+// 完成后简述：无Windows或网络测试依赖。

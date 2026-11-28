@@ -3,13 +3,16 @@
 | 模块 | 职责 |
 |---|---|
 | `crates/core/src/config.rs` | TOML、默认值、配置校验、热键、路径规则 |
-| `crates/core/src/model.rs` | 应用/窗口数据、AUMID/EXE 聚合后的 MRU 排序 |
+| `crates/core/src/model.rs` | 应用/窗口数据、固定项与去重MRU合并 |
+| `core/lyrics.rs`、`activation.rs`、`brightness.rs` | LRC时间轴、来源激活优先级、内屏匹配安全规则 |
+| `platform/media.rs`、`lyrics_net.rs` | 共享GSMTC事件/会话代次、系统HTTPS歌词与有界内存缓存 |
+| `platform/app_launch.rs`、`display.rs` | 用户固定目标/通知来源激活、显示拓扑与内外屏身份 |
 | `crates/core/src/layout.rs` | DIP/像素换算、尾巴折叠、工作区约束、通知排布 |
 | `crates/core/src/interaction.rs`、`island.rs` | 最新值去抖、文本行预算及岛整体可见几何判断 |
 | `crates/core/src/cache.rs`、`runtime.rs` | 双预算 LRU、可停止条件变量信号 |
 | `crates/core/src/notifications.rs` | 基线、去重、更新、移除、队列和计时 |
 | `crates/app/src/platform/desktop.rs` | 岛发现、WinEvent、可见性、窗口枚举和前台切换 |
-| `crates/app/src/platform/system.rs` | 系统控制工作线程、硬件/媒体/网络状态 |
+| `crates/app/src/platform/system.rs` | 系统控制工作线程、亮度/硬件/网络状态（媒体已独立） |
 | `crates/app/src/platform/icons.rs` | 异步 Shell/窗口图标、透明位图、WIC 流解码 |
 | `crates/app/src/platform/notification_db.rs`、`toast_identity.rs` | 系统 SQLite 只读快照、目录事件、自测 AUMID |
 | `crates/app/src/platform/notification.rs` | 监听工作线程、UI 授权、测试通知、toast 识别、事后健康与失败停用 |
@@ -24,9 +27,9 @@
 
 WndProc 不借用 Controller。原生控件同步发送的 WM_COMMAND、WM_CLOSE、DPI/大小/滚动/锁屏消息转为队列事件，在外层循环处理，避免 SetWindowPos、控件和模态系统界面的同步消息造成 Rust 可变借用重入。DPI 建议矩形在原消息有效期内复制/应用，不把临时 RECT 指针传到下一轮。
 
-窗口事件回调向最多 128 条的事件缓冲合并句柄/类型，再向消息窗口投递一次唤醒；岛位置事件按 PID/目标 HWND 过滤。岛跟随在主线程执行；应用扫描按事件合并（最短 100ms），岛缓存状态每 5 秒校验，完整查找/应用枚举每 30 秒兜底，未变化不重绘。附属入口由单个窗口绘制，跟随时小点和图标不会分别移动。只读取岛和应用窗口；SetWindowPos 用于自有窗口，以及经过识别的原生 toast（保存坐标/同 PID 恢复）；不用于其它 Shell 窗口。
+窗口事件回调向最多 128 条的事件缓冲合并句柄/类型，再向消息窗口投递一次唤醒；岛位置事件按 PID/已确认 HWND树过滤，先处理位置、无动画。岛跟随在主线程执行；应用扫描按事件合并（最短 100ms），岛缓存状态每 5 秒校验，完整查找/应用枚举每 30 秒兜底，未变化不重绘。附属入口由单个窗口绘制，跟随时小点和图标不会分别移动。只读取岛和应用窗口；SetWindowPos 用于自有窗口，以及经过识别的原生 toast（保存坐标/同 PID 恢复）；不用于其它 Shell 窗口。
 
-系统控制线程在面板关闭时无限阻塞，可见时以 2 秒采样状态、10 秒更新较慢硬件（操作/跨屏立即刷新）。通知以变更事件和条件变量唤醒，正常每 30 秒校验，事件不可用时 5 秒兜底，暂停时无限阻塞。后台结果通过有界通道及合并的 WM_APP 唤醒 UI，不靠短周期 UI tick。滑块请求合并并限频；显示器切换后重新发送监视器目标。内屏 WMI 按设备实例名匹配，不用第一个亮度实例冒充当前显示器。外屏物理监视器句柄在作用域结束销毁。
+系统控制线程在面板关闭时无限阻塞，可见时以 2 秒采样状态、10 秒更新较慢硬件（操作/跨屏立即刷新）。通知以变更事件和条件变量唤醒，正常每 30 秒校验，事件不可用时 5 秒兜底，暂停时无限阻塞。后台结果通过有界通道及合并的 WM_APP 唤醒 UI，不靠短周期 UI tick。滑块请求合并并限频；显示器切换后重新发送监视器目标。内屏 WMI 规范化匹配配对实例，仅已确认内屏且唯一活动实例时回退；外屏不试WMI，采用DDC/VCP。外屏物理监视器句柄在作用域结束销毁。
 
 自动隐藏不再依赖手工资格、已读取通知或自家卡片前置。WinEvent 候选识别后立即 ShowWindowAsync＋异步 SetWindowPos；200ms 核实，三次/连续失败、目标改变、隐藏后三秒无新卡片绘制等停用，设置保存原因。恢复核对同 PID/类及当前分类，过期只还原坐标不重放显示。详见 V013-FEEDBACK.md。
 
@@ -58,3 +61,9 @@ Linux 核心测试不链接 Windows API；Windows-target 检查真实编译平�
 `device_lists.rs` 在 MTA 以页面选择/代次管理最多 64 行的 WLAN、蓝牙配对和 Core Audio 输出数据；仅页可见时 5 秒查询，返回/关闭阻塞。有界命令 8/结果 4；默认输出切换使用兼容 IPolicyConfig，失败提示并跳系统设置。`core/devices.rs` 与 `core/toast.rs` 提供可测试的页面代次和分类规则。
 
 <!-- 编号：5：修改；主要修改内容：新增二级列表模块与自动 toast 生命周期、展开可见性边界；修改目的：说明五项反馈适配的线程和 API；完成后简述：不引入常驻扫描或帧循环。 -->
+
+0.1.4媒体从system.rs抽出，控制中心与左条共用manager/会话和命令，不因关闭主面板而失效。五类SMTC事件按代次合并，歌词网络与媒体分线程，下一句一次性唤醒；普通时间轴校准不造成UI持续重绘。音乐控台打开才有音量/默认设备订阅和本地1秒进度重绘，隐藏解绑并释放交换链。右入口与音乐共用实际/区域锚点，DWM只诊断，竖直对齐顶部15DIP。
+
+通知点击只由core/activation.rs生成可信来源的候选优先级，平台依次尝试；不解析执行任意toast launch。duration_seconds=0对应remaining_ms=None，超大有限值饱和换算并分段计时。5A三秒恢复未改。固定项与MRU在core合并，配置保存顺序稳定，离线图标仍可按缓存提取；启动路径运行时展开，相对路径以EXE目录解析。
+
+<!-- 编号：6：修改；主要修改内容：新增共享媒体/HTTPS/激活/拓扑模块，明确1A/3B/4B/5A和永久计时边界；修改目的：便于继续维护0.1.4；完成后简述：无任务栏/Gamma/系统库写入。 -->

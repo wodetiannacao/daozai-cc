@@ -2,7 +2,7 @@
 
 本程序的 Win32 窗口过滤、图标回退、WLAN/Radio、WMI/DDC、Core Audio、SMTC、通知基线和独立浮窗调用顺序，第一轮参考了 MacDock 中用户允许的模块，并以 Rust 重新组织实现。
 
-参考模块：`ControlCenterWindow.*`、`SystemControl.*`、`SystemAudio.*`、`MediaSession.*`、`WindowTracker.*`、`IconExtractor.*`、`IconCache.*`、`NotificationFeed.*`、`NotificationCenterWindow.*`、`HotkeyManager.*`。没有整文件拷贝；未读取或移植 TaskbarController。第一轮未采用通知数据库兜底；0.1.2 按新授权增加只读快照。此前未采用窗口移出屏幕；0.1.3 仅按本轮授权移动已识别的原生 toast HWND，详见下文。未采用 Gamma 调色、歌词服务或系统任务栏控制。
+参考模块：`ControlCenterWindow.*`、`SystemControl.*`、`SystemAudio.*`、`MediaSession.*`、`WindowTracker.*`、`IconExtractor.*`、`IconCache.*`、`NotificationFeed.*`、`NotificationCenterWindow.*`、`HotkeyManager.*`。没有整文件拷贝；未读取或移植 TaskbarController。第一轮未采用通知数据库兜底；0.1.2 按新授权增加只读快照。此前未采用窗口移出屏幕；0.1.3 仅按本轮授权移动已识别的原生 toast HWND，详见下文。未采用 Gamma 调色或系统任务栏控制；此前未采用歌词服务，0.1.4按用户确认增加双来源联网歌词，详见下文。
 
 MacDock：MIT，Copyright (c) 2026 爱运动的Cc。完整许可见 [MacDock-LICENSE.txt](MacDock-LICENSE.txt)，随源码和安装包分发。此说明也覆盖参考实现中有实质借鉴的调用结构，不因语言改写而遗漏声明。
 
@@ -59,3 +59,22 @@ Cargo 依赖以 `Cargo.lock` 为准；发布包的依赖许可清单由打包流
 没有整段搬运 C++、没有读取或移植 TaskbarController。移动仅针对已识别的原生 toast HWND（本轮明确授权），不操作其它 Shell 窗口/任务栏；通知库继续只读快照，不改源库，不使用 Gamma。
 
 <!-- 编号：4：修改；主要修改内容：补充本轮实际参考的通知识别、二级面板与硬件文件及 Rust 适配边界；修改目的：履行 MIT 来源与许可义务；完成后简述：完整许可原文保留，不移植无关模块。 -->
+
+## 0.1.4 实际参考
+
+MacDock v3.2.0 /81bf134，MIT、Copyright (c) 2026 爱运动的Cc；完整许可原文继续随源码与Setup/便携包分发。
+
+| 文件 | 本轮实际参考与适配 |
+|---|---|
+| `src/dock/DockWindow.cpp`、`.h`（音乐绘制/悬停/固定匹配部分）、`DockLayout.cpp`、`.h` | 212DIP音乐胶囊、默认48DIP高度、封面与文字/播放点布局、固定先于最近和去重；独立放在岛左侧，不移植Dock/任务栏管理 |
+| `src/dock/DockMusicPopupWindow.cpp`、`.h` | 328×188控台、22圆角、标题/封面/双句歌词/进度/按钮/音量坐标；160/240ms悬停交互，替换250ms轮询为事件与本地进度绘制 |
+| `src/shell/MediaSession.cpp`、`.h` | GSMTC媒体属性/控制、网易云搜索取LRC→LRCLIB回退、多时间戳LRC与时间锚点。Rust新增五类订阅/解绑、代次、网络取消/预算；不复制常驻轮询/听歌记录 |
+| `src/island/DynamicIslandWindow.cpp`、`.h`、`src/core/Spring.h`、`MathUtil.h` | 理解HWND透明余量与可见岛体分离；本项目选1A，不移植弹簧/声波/岛本体，不修改第三方岛仔 |
+| `src/render/LiquidGlass.h`、`GlassSurfaceWindow.cpp`、`.h` | 胶囊渐变/光边与控台玻璃/字体参数，适配现有Rust合成层 |
+| `src/app/Config.h`、`.cpp`、`src/shell/AppResolver.cpp`、`.h` | 默认iconSize、固定数组及启动身份分离、快捷方式解析；不采用同名EXE/同包多入口宽松匹配 |
+| `src/shell/SystemControl.cpp`、`.h`、`SystemAudio.cpp`、`.h` | WMI第一实例兼容思路与DDC/物理句柄生命周期；Rust增加拓扑、唯一内屏限定、VCP/失败缓存，完全不用Gamma |
+| `src/shell/NotificationFeed.cpp`、`.h`、`src/ui/NotificationCenterWindow.cpp`、`.h` | PrimaryId来源和卡片命中/关闭/回调；参考原版横幅点击回调打开通知面板，本项目自行实现来源应用身份激活，不声称原版已有同等深链功能 |
+
+未整段搬运C++，未读取或移植TaskbarController；DockWindow只取上述功能片段，不采用其中的任务栏操作调用。新增的系统HTTPS使用Windows自带WinHTTP/JSON，不分发系统DLL，不发送账号Cookie。完整MacDock-LICENSE.txt保持不变。
+
+<!-- 编号：5：修改；主要修改内容：列明0.1.4实际参考的音乐、岛体几何、固定、亮度和通知文件；修改目的：履行MIT义务并明确自行实现/禁区；完成后简述：保留完整许可，不搬无关模块。 -->

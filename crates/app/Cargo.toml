@@ -15,7 +15,7 @@ daozai-cc-core = { path = "../core" }
 toml.workspace = true
 
 windows = { version = "0.62", features = [
-    "Foundation", "Foundation_Collections", "ApplicationModel",
+    "Foundation", "Foundation_Collections", "ApplicationModel", "Data_Json",
     "Storage", "Storage_Search", "Storage_Streams", "Data_Xml_Dom", "UI_Notifications", "UI_Notifications_Management",
     "Media_Control", "Devices_Radios", "Devices_Enumeration", "Devices_Bluetooth",
     "Networking_Connectivity", "System_Power", "System_UserProfile", "System",
@@ -30,7 +30,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio", "Win32_Media_Audio_Endpoints",
     "Win32_NetworkManagement_WiFi", "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock",
-    "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole",
+    "Win32_System_Environment", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Networking_WinHttp", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole",
     "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_Power",
     "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Wmi",
     "Win32_System_Variant", "Win32_System_WinRT", "Win32_System_SystemInformation",
@@ -56,3 +56,8 @@ windows-core = "0.62"
 # 主要修改内容：启用 Windows.UI.Composition 与效果互操作，直接引用已锁定的 windows-core/windows-numerics。
 # 修改目的：按 MacDock 的 HostBackdrop/圆角视觉树重建玻璃，不依赖整窗系统底色。
 # 完成后简述：沿用现有 windows-rs 版本，无浏览器或持续渲染运行时。
+
+# 编号：4：修改
+# 主要修改内容：启用系统 JSON/HTTPS、显示拓扑与路径解析 API。
+# 修改目的：0.1.4 媒体歌词和稳健亮度，沿用 windows-rs 无新网络运行时。
+# 完成后简述：Windows 系统接口，不增加浏览器依赖。

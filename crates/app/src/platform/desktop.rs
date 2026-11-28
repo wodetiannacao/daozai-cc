@@ -40,6 +40,7 @@ pub struct Hooks {
     state: Option<HWINEVENTHOOK>,
     shell_locations: Vec<(u32, HWINEVENTHOOK)>,
     pid: u32,
+    last_hook_attempt: std::time::Instant,
 }
 
 impl Hooks {
@@ -74,6 +75,7 @@ impl Hooks {
             state: None,
             shell_locations: Vec::new(),
             pid: 0,
+            last_hook_attempt: std::time::Instant::now() - std::time::Duration::from_secs(60),
         }
     }
 }
@@ -116,11 +118,15 @@ impl Hooks {
                 .push(pid);
         }
     }
-    pub fn watch_island(&mut self, window: Option<isize>, pid: u32) {
+    pub fn watch_island(&mut self, window: Option<isize>, pid: u32) -> bool {
         ISLAND.store(window.unwrap_or(0), Ordering::Release);
-        if self.pid == pid {
-            return;
+        if self.pid == pid
+            && (self.location.is_some()
+                || self.last_hook_attempt.elapsed() < std::time::Duration::from_secs(30))
+        {
+            return pid == 0 || self.location.is_some();
         }
+        self.last_hook_attempt = std::time::Instant::now();
         if let Some(hook) = self.location.take() {
             unsafe {
                 let _ = UnhookWinEvent(hook);
@@ -162,6 +168,7 @@ impl Hooks {
                 self.state = Some(state);
             }
         }
+        pid == 0 || self.location.is_some()
     }
 }
 impl Drop for Hooks {
@@ -224,7 +231,7 @@ unsafe extern "system" fn event(
         return;
     }
     if [EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_STATECHANGE].contains(&event)
-        && window.0 as isize != ISLAND.load(Ordering::Acquire)
+        && !is_island_event(window)
     {
         let mut pid = 0;
         GetWindowThreadProcessId(window, Some(&mut pid));
@@ -241,6 +248,7 @@ unsafe extern "system" fn event(
     }
     if event != EVENT_SYSTEM_FOREGROUND
         && event != EVENT_OBJECT_DESTROY
+        && !is_island_event(window)
         && GetAncestor(window, GA_ROOT) != window
         && !["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"]
             .contains(&class(window).as_str())
@@ -285,22 +293,6 @@ pub fn shell_candidates() -> Vec<isize> {
         let _ = EnumWindows(Some(collect), LPARAM(&mut items as *mut _ as isize));
     }
     items
-}
-pub fn window_rect(window: HWND) -> Option<Rect> {
-    unsafe {
-        let mut r = RECT::default();
-        if DwmGetWindowAttribute(
-            window,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut r as *mut _ as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        )
-        .is_err()
-        {
-            GetWindowRect(window, &mut r).ok()?;
-        }
-        Some(rect(r))
-    }
 }
 pub fn work_area(window: Option<HWND>) -> (Rect, HMONITOR) {
     unsafe {
@@ -354,43 +346,124 @@ pub fn visible(window: HWND) -> bool {
         GetWindowRect(window, &mut raw).is_ok() && rect(raw).intersects(work_area(Some(window)).0)
     }
 }
-/// 可见性用实际 HWND 状态/矩形；DWM 的动画缓存不能把隐藏窗口判成可见。
-pub fn island_rect(window: HWND) -> Option<Rect> {
-    if !visible(window) {
-        return None;
+/// HWND 坐标始终是锚点基准；DWM 仅诊断，避免动画中切换坐标源。
+#[derive(Debug, Clone)]
+pub struct IslandAnchor {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub actual: Option<Rect>,
+    pub dwm: Option<Rect>,
+    pub region: Option<Rect>,
+    pub dpi: u32,
+    pub monitor: isize,
+    pub visible: bool,
+    pub body: Option<Rect>,
+}
+impl IslandAnchor {
+    pub fn diagnostic(&self) -> String {
+        format!(
+            "island hwnd={:x} pid={} actual={:?} dwm={:?} region={:?} body={:?} dpi={} monitor={:x} visible={}",
+            self.hwnd,
+            self.pid,
+            self.actual,
+            self.dwm,
+            self.region,
+            self.body,
+            self.dpi,
+            self.monitor,
+            self.visible
+        )
+    }
+}
+pub fn island_anchor(window: HWND, config: &Island) -> IslandAnchor {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(window).max(96);
+        let mut raw = RECT::default();
+        let actual = GetWindowRect(window, &mut raw).ok().map(|_| rect(raw));
+        let mut frame = RECT::default();
+        let dwm = DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut frame as *mut _ as _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .ok()
+        .map(|_| rect(frame));
+        let handle = CreateRectRgn(0, 0, 0, 0);
+        let kind = GetWindowRgn(window, handle);
+        let mut box_rect = RECT::default();
+        let bounded = GetRgnBox(handle, &mut box_rect);
+        let _ = DeleteObject(handle.into());
+        let region = actual.and_then(|r| {
+            if kind.0 != ERROR
+                && kind != NULLREGION
+                && bounded.0 != ERROR
+                && bounded != NULLREGION
+                && box_rect.left >= 0
+                && box_rect.top >= 0
+                && box_rect.right <= r.w
+                && box_rect.bottom <= r.h
+            {
+                Some(Rect {
+                    x: r.x + box_rect.left,
+                    y: r.y + box_rect.top,
+                    w: box_rect.right - box_rect.left,
+                    h: box_rect.bottom - box_rect.top,
+                })
+            } else {
+                None
+            }
+        });
+        let work = work_area(Some(window));
+        let visible = visible(window)
+            && kind != NULLREGION
+            && actual.is_some_and(|r| daozai_cc_core::island::visible_rect(r, work.0, dpi));
+        let body = if visible {
+            region.or(actual).and_then(|mut r| {
+                let inset = config
+                    .insets
+                    .map(|v| daozai_cc_core::layout::px(v as f32, dpi));
+                r.x += inset[0];
+                r.y += inset[1];
+                r.w -= inset[0] + inset[2];
+                r.h -= inset[1] + inset[3];
+                (r.w > 0 && r.h > 0 && r.intersects(work.0)).then_some(r)
+            })
+        } else {
+            None
+        };
+        IslandAnchor {
+            hwnd: window.0 as isize,
+            pid,
+            actual,
+            dwm,
+            region,
+            dpi,
+            monitor: work.1.0 as isize,
+            visible,
+            body,
+        }
+    }
+}
+/// 仅岛自身或同进程、属于已确认窗口树的事件才能触发高优先级跟随。
+pub fn is_island_event(window: HWND) -> bool {
+    let root = ISLAND.load(Ordering::Acquire);
+    if root == 0 {
+        return false;
     }
     unsafe {
-        let mut raw = RECT::default();
-        GetWindowRect(window, &mut raw).ok()?;
-        let raw = rect(raw);
-        if !daozai_cc_core::island::visible_rect(
-            raw,
-            work_area(Some(window)).0,
-            windows::Win32::UI::HiDpi::GetDpiForWindow(window),
-        ) {
-            return None;
-        }
-        let region = CreateRectRgn(0, 0, 0, 0);
-        let kind = GetWindowRgn(window, region);
-        let _ = DeleteObject(region.into());
-        if kind == NULLREGION {
-            return None;
-        }
-        let frame = window_rect(window).unwrap_or(raw);
-        if (frame.x - raw.x).abs() <= 32
-            && (frame.y - raw.y).abs() <= 32
-            && (frame.w - raw.w).abs() <= 32
-            && (frame.h - raw.h).abs() <= 32
-        {
-            Some(frame)
-        } else {
-            Some(raw)
-        }
+        let (mut a, mut b) = (0, 0);
+        GetWindowThreadProcessId(window, Some(&mut a));
+        GetWindowThreadProcessId(hwnd(root), Some(&mut b));
+        a != 0 && a == b && (window == hwnd(root) || IsChild(hwnd(root), window).as_bool())
     }
 }
 pub struct IslandMatch {
     pub candidates: Vec<isize>,
     pub selected: Option<isize>,
+    pub anchor: Option<IslandAnchor>,
     pub rect: Option<Rect>,
     pub error: Option<String>,
 }
@@ -435,10 +508,12 @@ pub fn find_island(config: &Island, previous: Option<isize>) -> IslandMatch {
     } else {
         None
     };
-    let r = selected.and_then(|h| island_rect(hwnd(h)));
+    let anchor = selected.map(|h| island_anchor(hwnd(h), config));
+    let r = anchor.as_ref().and_then(|a| a.body);
     IslandMatch {
         candidates: search.found,
         selected,
+        anchor,
         rect: r,
         error,
     }
@@ -650,3 +725,8 @@ pub fn activate(window: &AppWindow) -> bool {
 // 主要修改内容：岛状态事件与实际 HWND 矩形/区域/微小尺寸检查；排除自身候选，Shell 位置钩子按 PID/类过滤。
 // 修改目的：设置打开后不因 DWM 缓存重新显示已隐藏尾巴，捕捉 toast 入场位置变化。
 // 完成后简述：不做全局高频位置扫描，未知纯自绘透明仍需实机诊断。
+
+// 编号：4：修改
+// 主要修改内容：1A 统一 HWND/区域锚点快照，DWM 只诊断；同 PID 窗口树位置事件直达。
+// 修改目的：消除动画期间矩形来源切换及子窗尺寸事件遗漏。
+// 完成后简述：可见边距 DIP 校准，不注入/修改岛仔，无位置动画。

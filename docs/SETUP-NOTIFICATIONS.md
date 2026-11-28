@@ -1,13 +1,13 @@
-# 0.1.3：普通 EXE、Inno Setup 与无身份通知
+# 0.1.4：普通 EXE、Inno Setup 与无身份通知
 
 用户已确认本轮变更 1A/2A：不再以 MSIX/证书作为默认安装及通知前提，允许读取通知库快照。此前文档中“禁止通知数据库”“需要 MSIX”是旧版本历史，本页与 README 的当前行为优先。3A 省电真实状态及设置入口、功能取舍、玻璃样式、亮度去抖、岛展开现在仍显示，整体隐藏才跟随隐藏，详见 V013-FEEDBACK.md。
 
 ## 安装与发布
 
-- Rust 版本 0.1.3，Setup 版本 0.1.3，EXE 清单数值版本 0.1.3.0。主脚本 `packaging/Build-Setup.ps1`：Windows 构建带图标和 asInvoker/DPI manifest 的 EXE，静态 CRT，收集项目/MacDock/Cargo 许可，调用 Inno Setup 6 的 ISCC。
+- Rust 版本 0.1.4，Setup 版本 0.1.4，EXE 清单数值版本 0.1.4.0。主脚本 `packaging/Build-Setup.ps1`：Windows 构建带图标和 asInvoker/DPI manifest 的 EXE，静态 CRT，收集项目/MacDock/Cargo 许可，调用 Inno Setup 6 的 ISCC。
 - `packaging/DaozaiCC.iss` 使用固定自有 AppId、`PrivilegesRequired=lowest`，默认 `{localappdata}\Programs\DaozaiCC`；用户开始菜单快捷方式始终创建。桌面/自启均为默认不勾的附加任务，每次安装需按意愿选择。HKCU Run 的命令路径带引号，取消选项移除旧值；卸载清安装文件、快捷方式、Run 和自有 AUMID 注册，不清用户 TOML。
 - 自启仅用户级；不安装服务、不提权、不操作任务栏。运行中升级/卸载请先从设置退出，Inno 的 Restart Manager 可提示关闭占用文件的程序；不移植 MacDock 自定义安装器的进程强杀。
-- 默认产物 `dist/DaozaiCC-Setup-0.1.3-x64.exe`、`dist/daozai-cc.exe`、`dist/DaozaiCC-0.1.3-x64-portable.zip`、`SHA256.txt` 和 `licenses/`。便携 ZIP 包含全部许可证；分发裸 EXE 时应同时分发许可文件。
+- 默认产物 `dist/DaozaiCC-Setup-0.1.4-x64.exe`、`dist/daozai-cc.exe`、`dist/DaozaiCC-0.1.4-x64-portable.zip`、`SHA256.txt` 和 `licenses/`。便携 ZIP 包含全部许可证；分发裸 EXE 时应同时分发许可文件。
 - CI `windows-latest` 执行 `choco install innosetup --yes --no-progress`、Windows 全目标测试和脚本，上传 artifact；Linux 作纯逻辑测试与 Windows 类型/Clippy 检查。不签名、不创建证书、不自动安装、不发 Release、不修改计费。无签名可能触发 SmartScreen/企业策略，这不等于需要信任自签证书。
 - 旧 MSIX 工具保留为非默认调试路径；Setup 不自动卸载旧包或读迁移旧包数据。旧用户应退出、备份配置、在系统设置卸载旧包，再安装和迁移 TOML。
 
@@ -48,3 +48,7 @@ UI 的 5 秒维护、30 秒发现、可见面板 2 秒/硬件 10 秒、按需一
 <!-- 编号：1：新增；主要修改内容：说明 0.1.2 安装器、无身份双来源、快照隐私/限制和事件调度；修改目的：使已确认改方案可审计；完成后简述：明确旧方案历史、降级与 Windows 待验收。 -->
 
 <!-- 编号：2：修改；主要修改内容：同步 0.1.3 交付、250ms 调度、自动隐藏/诊断及展开策略；修改目的：当前说明不再要求旧手动资格；完成后简述：保留只读快照与安装路径规则。 -->
+
+0.1.4 保持已安装D盘路径与同一AppId，用户数据/日志不在安装盘。通知点击按来源身份激活，不重放任意launch命令；时长0永久、正整数无30秒上限；三秒恢复原生横幅兜底保持。新增联网歌词默认开及关闭说明见 [V014-IMPLEMENTATION.md](V014-IMPLEMENTATION.md)。
+
+<!-- 编号：3：修改；主要修改内容：同步0.1.4交付及通知点击/永久时长/三秒兜底；修改目的：指导自定义路径升级；完成后简述：MSIX仍非默认，无证书要求。 -->
