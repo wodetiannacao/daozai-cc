@@ -363,6 +363,9 @@ impl Default for Reader {
     }
 }
 impl Reader {
+    pub fn invalidate_snapshot(&mut self) {
+        self.stamp = None;
+    }
     pub fn clear(&mut self) {
         self.stamp = None;
         self.notices.clear();
@@ -515,9 +518,9 @@ impl Watcher {
                         watch = None;
                     }
                     signal.notify();
-                    // 有真实文件事件才进入一秒合并窗口；控制/停止能立刻打断，不常驻唤醒。
+                    // 有真实文件事件才进入250ms 合并窗口；控制/停止能立刻打断，不常驻唤醒。
                     unsafe {
-                        WaitForSingleObject(wake, 1000);
+                        WaitForSingleObject(wake, 250);
                     }
                 } else {
                     break;
@@ -684,3 +687,8 @@ mod tests {
 // 主要修改内容：Windows 专项测试覆盖系统 XML、实体限制、含 WAL 快照、新消息/64 位 ID、只读拒写和源文件保持。
 // 修改目的：Windows CI 使用合成库验证真实系统 API，无需用户通知权限或读取真实通知库。
 // 完成后简述：Linux 仅做类型检查，此测试必须在 Windows runner/本机运行；测试文件只在用户自有测试目录。
+
+// 编号：3：修改
+// 主要修改内容：目录事件合并窗口缩短为 250ms。
+// 修改目的：减少横幅等待，仍用阻塞事件而不是轮询。
+// 完成后简述：只读快照、缓存和暂停策略不变。

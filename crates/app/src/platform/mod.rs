@@ -1,6 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 // Windows FFI 均限制在本模块；回调不持有 Rust 界面对象，避免消息重入别名。
 mod desktop;
+mod device_lists;
 mod glass;
 mod graphics;
 mod icons;
@@ -11,6 +12,7 @@ mod settings;
 mod store;
 mod system;
 mod toast_identity;
+mod toast_log;
 mod ui;
 mod util;
 mod wake;
@@ -36,3 +38,8 @@ pub use util::fatal;
 // 主要修改内容：接入通知库只读兜底与普通 EXE toast 注册。
 // 修改目的：移除运行时对 MSIX 身份的依赖。
 // 完成后简述：保留平台隔离和原服务边界。
+
+// 编号：5：修改
+// 主要修改内容：接入 toast 诊断及可见二级列表后台。
+// 修改目的：完成 0.1.3 本机反馈修复。
+// 完成后简述：保持 Windows 边界隔离。

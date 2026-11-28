@@ -60,12 +60,15 @@ pub fn tail(
     offset: (i32, i32),
 ) -> Option<TailLayout> {
     let unit = |n| px(n, dpi);
-    let x = island.right() + unit(3.) + unit(offset.0 as f32);
+    let desired_x = island.right() + unit(3.) + unit(offset.0 as f32);
+    let minimum = unit(if total > 0 { 78. } else { 30. }).min(work.w);
+    let x = desired_x.clamp(work.x, (work.right() - minimum).max(work.x));
     let h = unit(40.);
     let y = island.y + (island.h - h) / 2 + unit(offset.1 as f32);
-    if x < work.x || x + unit(30.) > work.right() || y + h <= work.y || y >= work.bottom() {
+    if !island.intersects(work) || work.w < unit(30.) || work.h <= 0 {
         return None;
     }
+    let y = y.clamp(work.y, (work.bottom() - h).max(work.y));
     let available = work.right() - x;
     let mut visible = requested.min(total);
     loop {
@@ -158,6 +161,32 @@ mod tests {
         assert!(rounded_contains(167., 43., 334., 86., 20.));
     }
     #[test]
+    fn expanded_island_near_edge_keeps_entry_and_overflow() {
+        let work = Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        let tail = tail(
+            Rect {
+                x: 400,
+                y: 0,
+                w: 1510,
+                h: 300,
+            },
+            work,
+            96,
+            3,
+            6,
+            (0, 0),
+        )
+        .unwrap();
+        assert_eq!(tail.overflow, 6);
+        assert!(tail.rect.right() <= work.right());
+        assert!(tail.rect.x >= work.x);
+    }
+    #[test]
     fn narrow_monitor_folds_icons_without_moving_island() {
         let work = Rect {
             x: -1920,
@@ -175,21 +204,21 @@ mod tests {
         assert!(r.rect.right() <= 0);
         assert!(r.visible < 3);
         assert_eq!(r.visible + r.overflow, 8);
-        assert_eq!(
-            tail(
-                Rect {
-                    x: -20,
-                    w: 20,
-                    ..island
-                },
-                work,
-                96,
-                3,
-                8,
-                (0, 0)
-            ),
-            None
-        );
+        let edge = tail(
+            Rect {
+                x: -20,
+                w: 20,
+                ..island
+            },
+            work,
+            96,
+            3,
+            8,
+            (0, 0),
+        )
+        .unwrap();
+        assert_eq!(edge.overflow, 8);
+        assert!(edge.rect.right() <= work.right());
     }
     #[test]
     fn bottom_notifications_respect_work_area_and_dpi() {
@@ -253,3 +282,8 @@ mod tests {
 // 主要修改内容：通知采用 MacDock 的 334×86 DIP 横幅尺寸，统一圆角卡片命中规则。
 // 修改目的：统一卡片排布与实际绘制、点击区域，正文按完整行省略。
 // 完成后简述：继续遵守工作区、DPI、堆叠和岛下避让规则。
+
+// 编号：3：修改
+// 主要修改内容：岛展开靠近屏幕边缘仍保留入口和溢出按钮，尾巴位置限于工作区。
+// 修改目的：展开不再导致布局无空间就消失。
+// 完成后简述：必要时折叠图标，可能贴在岛右缘内侧；不移动岛或任务栏。

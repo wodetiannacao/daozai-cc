@@ -25,6 +25,7 @@ use windows::{
 pub const DIRTY_MESSAGE: u32 = WM_APP + 10;
 static SINK: AtomicIsize = AtomicIsize::new(0);
 static POSTED: AtomicBool = AtomicBool::new(false);
+static SHELL_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static ISLAND: AtomicIsize = AtomicIsize::new(0);
 static PENDING: Mutex<(Vec<(u32, isize)>, bool)> = Mutex::new((Vec::new(), false));
 pub fn take_events() -> (Vec<(u32, isize)>, bool) {
@@ -36,6 +37,8 @@ pub fn take_events() -> (Vec<(u32, isize)>, bool) {
 pub struct Hooks {
     global: Vec<HWINEVENTHOOK>,
     location: Option<HWINEVENTHOOK>,
+    state: Option<HWINEVENTHOOK>,
+    shell_locations: Vec<(u32, HWINEVENTHOOK)>,
     pid: u32,
 }
 
@@ -68,17 +71,62 @@ impl Hooks {
         Self {
             global: hooks,
             location: None,
+            state: None,
+            shell_locations: Vec::new(),
             pid: 0,
         }
     }
 }
 impl Hooks {
+    pub fn watch_shell(&mut self, window: HWND) {
+        let cls = class(window);
+        if !["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"].contains(&cls.as_str()) {
+            return;
+        }
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(window, Some(&mut pid));
+        }
+        if self.shell_locations.iter().any(|(known, _)| *known == pid)
+            || self.shell_locations.len() >= 4
+        {
+            return;
+        }
+        let path = process_path(pid).unwrap_or_default().to_ascii_lowercase();
+        let name = path.rsplit('\\').next().unwrap_or("");
+        if !["shellexperiencehost.exe", "shellhost.exe"].contains(&name) {
+            return;
+        }
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(event),
+                pid,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if !hook.is_invalid() {
+            self.shell_locations.push((pid, hook));
+            SHELL_PIDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(pid);
+        }
+    }
     pub fn watch_island(&mut self, window: Option<isize>, pid: u32) {
         ISLAND.store(window.unwrap_or(0), Ordering::Release);
         if self.pid == pid {
             return;
         }
         if let Some(hook) = self.location.take() {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        if let Some(hook) = self.state.take() {
             unsafe {
                 let _ = UnhookWinEvent(hook);
             }
@@ -99,6 +147,20 @@ impl Hooks {
             if !hook.is_invalid() {
                 self.location = Some(hook);
             }
+            let state = unsafe {
+                SetWinEventHook(
+                    EVENT_OBJECT_STATECHANGE,
+                    EVENT_OBJECT_STATECHANGE,
+                    None,
+                    Some(event),
+                    pid,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                )
+            };
+            if !state.is_invalid() {
+                self.state = Some(state);
+            }
         }
     }
 }
@@ -111,6 +173,17 @@ impl Drop for Hooks {
                 let _ = UnhookWinEvent(hook);
             }
         }
+        if let Some(hook) = self.state.take() {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        for (_, hook) in self.shell_locations.drain(..) {
+            unsafe {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+        SHELL_PIDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         for hook in &self.global {
             unsafe {
                 let _ = UnhookWinEvent(*hook);
@@ -143,18 +216,34 @@ unsafe extern "system" fn event(
             | EVENT_OBJECT_SHOW
             | EVENT_OBJECT_HIDE
             | EVENT_OBJECT_LOCATIONCHANGE
+            | EVENT_OBJECT_STATECHANGE
             | EVENT_OBJECT_NAMECHANGE
             | EVENT_OBJECT_CLOAKED
             | EVENT_OBJECT_UNCLOAKED
     ) {
         return;
     }
-    if event == EVENT_OBJECT_LOCATIONCHANGE && window.0 as isize != ISLAND.load(Ordering::Acquire) {
-        return;
+    if [EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_STATECHANGE].contains(&event)
+        && window.0 as isize != ISLAND.load(Ordering::Acquire)
+    {
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        if event == EVENT_OBJECT_STATECHANGE
+            || !SHELL_PIDS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&pid)
+            || !["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"]
+                .contains(&class(window).as_str())
+        {
+            return;
+        }
     }
     if event != EVENT_SYSTEM_FOREGROUND
         && event != EVENT_OBJECT_DESTROY
         && GetAncestor(window, GA_ROOT) != window
+        && !["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"]
+            .contains(&class(window).as_str())
     {
         return;
     }
@@ -178,6 +267,25 @@ unsafe extern "system" fn event(
     }
 }
 
+/// 启动/重新启用时一次性找已显示的宿主；不是定时清扫。
+pub fn shell_candidates() -> Vec<isize> {
+    unsafe extern "system" fn collect(window: HWND, param: LPARAM) -> BOOL {
+        let items = &mut *(param.0 as *mut Vec<isize>);
+        if items.len() < 32
+            && IsWindowVisible(window).as_bool()
+            && ["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"]
+                .contains(&class(window).as_str())
+        {
+            items.push(window.0 as isize);
+        }
+        TRUE
+    }
+    let mut items = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect), LPARAM(&mut items as *mut _ as isize));
+    }
+    items
+}
 pub fn window_rect(window: HWND) -> Option<Rect> {
     unsafe {
         let mut r = RECT::default();
@@ -242,10 +350,42 @@ pub fn visible(window: HWND) -> bool {
                 return false;
             }
         }
-        window_rect(window).is_some_and(|r| {
-            let (work, _) = work_area(Some(window));
-            r.intersects(work)
-        })
+        let mut raw = RECT::default();
+        GetWindowRect(window, &mut raw).is_ok() && rect(raw).intersects(work_area(Some(window)).0)
+    }
+}
+/// 可见性用实际 HWND 状态/矩形；DWM 的动画缓存不能把隐藏窗口判成可见。
+pub fn island_rect(window: HWND) -> Option<Rect> {
+    if !visible(window) {
+        return None;
+    }
+    unsafe {
+        let mut raw = RECT::default();
+        GetWindowRect(window, &mut raw).ok()?;
+        let raw = rect(raw);
+        if !daozai_cc_core::island::visible_rect(
+            raw,
+            work_area(Some(window)).0,
+            windows::Win32::UI::HiDpi::GetDpiForWindow(window),
+        ) {
+            return None;
+        }
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let kind = GetWindowRgn(window, region);
+        let _ = DeleteObject(region.into());
+        if kind == NULLREGION {
+            return None;
+        }
+        let frame = window_rect(window).unwrap_or(raw);
+        if (frame.x - raw.x).abs() <= 32
+            && (frame.y - raw.y).abs() <= 32
+            && (frame.w - raw.w).abs() <= 32
+            && (frame.h - raw.h).abs() <= 32
+        {
+            Some(frame)
+        } else {
+            Some(raw)
+        }
     }
 }
 pub struct IslandMatch {
@@ -261,7 +401,9 @@ pub fn find_island(config: &Island, previous: Option<isize>) -> IslandMatch {
     }
     unsafe extern "system" fn enumerate(window: HWND, param: LPARAM) -> BOOL {
         let search = &mut *(param.0 as *mut Search<'_>);
-        if title(window) == search.config.window_title {
+        let mut owner = 0;
+        GetWindowThreadProcessId(window, Some(&mut owner));
+        if owner != GetCurrentProcessId() && title(window) == search.config.window_title {
             let mut pid = 0;
             GetWindowThreadProcessId(window, Some(&mut pid));
             let path = process_path(pid).unwrap_or_default();
@@ -293,9 +435,7 @@ pub fn find_island(config: &Island, previous: Option<isize>) -> IslandMatch {
     } else {
         None
     };
-    let r = selected
-        .filter(|h| visible(hwnd(*h)))
-        .and_then(|h| window_rect(hwnd(h)));
+    let r = selected.and_then(|h| island_rect(hwnd(h)));
     IslandMatch {
         candidates: search.found,
         selected,
@@ -505,3 +645,8 @@ pub fn activate(window: &AppWindow) -> bool {
 // 主要修改内容：窗口事件合并到 128 项，位置钩子仅订阅岛进程；应用/窗口/候选列表增加硬上限。
 // 修改目的：避免全局位置事件洪泛、OS 消息堆积和无界元数据列表。
 // 完成后简述：事件溢出标记触发低频完整重扫，正常跟随只读取缓存的岛 HWND。
+
+// 编号：2：修改
+// 主要修改内容：岛状态事件与实际 HWND 矩形/区域/微小尺寸检查；排除自身候选，Shell 位置钩子按 PID/类过滤。
+// 修改目的：设置打开后不因 DWM 缓存重新显示已隐藏尾巴，捕捉 toast 入场位置变化。
+// 完成后简述：不做全局高频位置扫描，未知纯自绘透明仍需实机诊断。

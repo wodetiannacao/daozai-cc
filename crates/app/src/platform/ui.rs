@@ -1,3 +1,4 @@
+use super::device_lists;
 use super::{
     desktop::{self, Hooks},
     glass::Style,
@@ -11,10 +12,10 @@ use super::{
     util::*,
     wake::{self, Wake},
 };
+use daozai_cc_core::devices::{Kind, Selection, VISIBLE_ROWS};
 use daozai_cc_core::{
     cache::Cache,
     config::{Config, Hotkey},
-    island::IslandGate,
     layout::{self, Rect, TailLayout},
     model::{App, AppWindow, RecentApps},
     notifications::NotificationQueue,
@@ -50,7 +51,6 @@ const NOTICE: usize = 3;
 const CORNER: usize = 4;
 const TOAST: usize = 5;
 const FEEDBACK: usize = 6;
-const ISLAND_SETTLE: usize = 7;
 const TAIL: isize = 1;
 const PANEL: isize = 2;
 const OVERFLOW: isize = 3;
@@ -71,6 +71,10 @@ enum Action {
     More,
     CloseNotice(usize),
     OpenNotice(usize),
+    OpenDevices(Kind),
+    DeviceBack,
+    DeviceRefresh,
+    DeviceRow(device_lists::Operation),
 }
 #[derive(Clone)]
 struct Hit {
@@ -357,6 +361,10 @@ struct Controller {
     feed: Feed,
     suppress: Suppressor,
     snapshot: system::Snapshot,
+    device_worker: device_lists::Worker,
+    device_selection: Selection,
+    device_page: Option<device_lists::Page>,
+    device_scroll: usize,
     apps: Vec<App>,
     recent: RecentApps,
     icons: IconWorker,
@@ -398,8 +406,7 @@ struct Controller {
     last_discovery: Instant,
     hovered: Option<usize>,
     timers: HashMap<usize, Instant>,
-    started: Instant,
-    island_gate: IslandGate,
+    notification_unready_since: Option<Instant>,
 }
 
 pub fn run() -> std::result::Result<(), String> {
@@ -601,15 +608,7 @@ fn run_inner() -> std::result::Result<(), String> {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        for id in [
-            MAINTENANCE,
-            WORK,
-            NOTICE,
-            CORNER,
-            TOAST,
-            FEEDBACK,
-            ISLAND_SETTLE,
-        ] {
+        for id in [MAINTENANCE, WORK, NOTICE, CORNER, TOAST, FEEDBACK] {
             let _ = KillTimer(Some(host), id);
         }
         let _ = WTSUnRegisterSessionNotification(host);
@@ -640,7 +639,8 @@ impl Controller {
         }
         let (work, monitor) = desktop::work_area(None);
         let now = Instant::now();
-        let suppress = Suppressor::new();
+        let suppress = Suppressor::new(store.data.join("logs").join("toast-hide.log"));
+        suppress.record("0.1.3 自动兼容隐藏；无需旧测试资格；候选标题/用户目录脱敏");
         settings.populate(&config, suppress.qualified(&config.notifications));
         let wake = Wake::new(host);
         let feed = Feed::start(wake.clone(), !config.notifications.enabled);
@@ -655,6 +655,10 @@ impl Controller {
             banners,
             hooks: Some(Hooks::new(host)),
             backend: Backend::start(wake.clone()),
+            device_worker: device_lists::Worker::start(wake.clone()),
+            device_selection: Selection::default(),
+            device_page: None,
+            device_scroll: 0,
             feed,
             suppress,
             snapshot: Default::default(),
@@ -699,8 +703,7 @@ impl Controller {
             last_discovery: now - Duration::from_secs(60),
             hovered: None,
             timers: HashMap::new(),
-            started: now,
-            island_gate: IslandGate::default(),
+            notification_unready_since: Some(now),
         })
     }
     fn feedback(&mut self, text: &str) {
@@ -711,34 +714,42 @@ impl Controller {
         self.update_status();
     }
     fn update_status(&self) {
-        let suppression = if !self.notification_healthy {
-            "抑制已禁用：通知监听未就绪"
-        } else if !self.suppress.qualified(&self.config.notifications) {
-            "抑制未获本机验证（系统/程序升级需重测）"
-        } else if self.config.notifications.hide_native_toasts {
-            "自动抑制已启用（兼容模式）"
-        } else {
-            "原生 toast 保持显示"
-        };
+        let suppression =
+            if let Some(reason) = &self.config.notifications.suppression_disabled_reason {
+                format!("已自动停用：{reason}")
+            } else if !self.config.notifications.enabled
+                || !self.config.notifications.hide_native_toasts
+            {
+                "未启用原生横幅隐藏".into()
+            } else {
+                "已启用自动兼容隐藏（失败会停用，无需测试资格）".into()
+            };
         self.settings.status(&format!(
-            "{}\r\n{}；{}\r\n{}",
+            "{}\r\n{}；{}\r\n隐藏日志：{}\r\n{}",
             self.island_status,
             self.notification_status,
             suppression,
+            self.suppress.log_path().display(),
             if self.feedback_until > Instant::now() {
                 &self.feedback
             } else {
-                "配置和诊断日志位于用户应用数据目录；通知正文不落盘。"
+                "日志不含通知正文；自定义通知库快照读后清理。"
             }
         ));
     }
     fn show_settings(&mut self) {
+        if let Err(e) = self.follow() {
+            self.store.log(&format!("打开设置前跟随检查失败：{e}"));
+        }
         self.settings.populate(
             &self.config,
             self.suppress.qualified(&self.config.notifications),
         );
         self.update_status();
         self.settings.show();
+        if let Err(e) = self.follow() {
+            self.store.log(&format!("打开设置后跟随检查失败：{e}"));
+        }
     }
     fn bind_hotkey(&mut self, text: &str) -> std::result::Result<(), String> {
         let hotkey = Hotkey::parse(text)?;
@@ -761,8 +772,18 @@ impl Controller {
         }
         Ok(())
     }
-    fn apply(&mut self, config: Config) -> std::result::Result<(), String> {
+    fn apply(&mut self, mut config: Config) -> std::result::Result<(), String> {
         config.validate()?;
+        if !config.notifications.hide_native_toasts && self.config.notifications.hide_native_toasts
+        {
+            config.notifications.suppression_disabled_reason = None;
+        }
+        if config.notifications.hide_native_toasts && !self.config.notifications.hide_native_toasts
+        {
+            config.notifications.suppression_disabled_reason = None;
+            self.suppress.reset();
+            self.notification_unready_since = (!self.notification_healthy).then(Instant::now);
+        }
         let old = self.config.hotkey.clone();
         let change = old != config.hotkey || self.hotkey_id.is_none();
         if change {
@@ -784,12 +805,10 @@ impl Controller {
         if self.config.notifications.enabled != config.notifications.enabled {
             self.queue.reset();
             self.notification_healthy = false;
+            self.notification_unready_since = config.notifications.enabled.then(Instant::now);
         }
         self.feed
             .pause(!config.notifications.enabled || self.locked);
-        if self.config.island != config.island {
-            self.island_gate = IslandGate::default();
-        }
         self.config = config;
         self.discover_island = true;
         self.mouse_key = None;
@@ -816,7 +835,6 @@ impl Controller {
                 GetWindowThreadProcessId(hwnd(raw), Some(&mut pid));
                 if pid != self.island_pid || title(hwnd(raw)) != self.config.island.window_title {
                     self.island = None;
-                    self.island_gate = IslandGate::default();
                     self.discover_island = true;
                 }
             }
@@ -830,10 +848,7 @@ impl Controller {
                 desktop::IslandMatch {
                     candidates: self.settings.candidates.clone(),
                     selected: self.island,
-                    rect: self
-                        .island
-                        .filter(|raw| desktop::visible(hwnd(*raw)))
-                        .and_then(|raw| desktop::window_rect(hwnd(raw))),
+                    rect: self.island.and_then(|raw| desktop::island_rect(hwnd(raw))),
                     error: None,
                 }
             };
@@ -883,25 +898,7 @@ impl Controller {
                 panel: true,
             });
         }
-        let compact = self
-            .island
-            .zip(self.island_rect)
-            .is_some_and(|(raw, rect)| {
-                self.island_gate.observe_with_limits(
-                    raw,
-                    rect,
-                    dpi,
-                    self.started.elapsed().as_millis() as u64,
-                    (
-                        self.config.island.compact_max_width,
-                        self.config.island.compact_max_height,
-                    ),
-                )
-            });
-        if self.island_rect.is_some() && !compact {
-            self.island_status = "岛仔展开或正在收回，入口和应用尾巴已隐藏".into();
-        }
-        self.tail_layout = self.island_rect.filter(|_| compact).and_then(|r| {
+        self.tail_layout = self.island_rect.and_then(|r| {
             layout::tail(
                 r,
                 work,
@@ -1000,6 +997,7 @@ impl Controller {
         self.position_banners()
     }
     fn close_panel(&mut self) {
+        self.select_device_page(None);
         self.panel_open = false;
         self.panel_from_dot = false;
         self.panel.hide();
@@ -1015,6 +1013,16 @@ impl Controller {
             monitor: self.monitor,
             panel: false,
         });
+    }
+    fn select_device_page(&mut self, kind: Option<Kind>) {
+        let epoch = self.device_worker.select(kind);
+        self.device_selection = Selection { kind, epoch };
+        self.device_page = None;
+        self.device_scroll = 0;
+        self.panel.keyboard_focus = false;
+        self.panel.focus = 0;
+        self.panel.hover_hit = None;
+        self.panel.invalidate();
     }
     fn refresh_apps(&mut self) -> Result<()> {
         let foreground = unsafe { GetForegroundWindow() }.0 as isize;
@@ -1182,13 +1190,6 @@ impl Controller {
         }
     }
     fn after_message(&mut self) {
-        self.arm(
-            ISLAND_SETTLE,
-            // 岛不可见时不重置已过期的稳定计时器，避免 10ms 最小期限反复唤醒。
-            self.island_rect
-                .and_then(|_| self.island_gate.deadline())
-                .map(|ms| self.started + Duration::from_millis(ms)),
-        );
         if !self.feedback.is_empty() && self.feedback_until <= Instant::now() {
             self.feedback.clear();
             self.panel.invalidate();
@@ -1211,8 +1212,8 @@ impl Controller {
         self.arm(
             TOAST,
             self.suppress
-                .has_pending()
-                .then(|| Instant::now() + Duration::from_secs(1)),
+                .next_check()
+                .map(|delay| Instant::now() + delay),
         );
         if !self.tail.shown
             && !self.panel.shown
@@ -1337,6 +1338,28 @@ impl Controller {
                 }
             }
         }
+        for _ in 0..4 {
+            let Ok(event) = self.device_worker.rx.try_recv() else {
+                break;
+            };
+            if !self.panel_open || !self.device_selection.accepts(event.kind, event.epoch) {
+                continue;
+            }
+            let fallback = event.fallback;
+            let kind = event.kind;
+            self.device_scroll = self
+                .device_scroll
+                .min(event.page.rows.len().saturating_sub(VISIBLE_ROWS));
+            self.device_page = Some(event.page);
+            self.panel.invalidate();
+            if fallback {
+                self.feedback("设备操作未成功，尝试打开 Windows 设置；请核对系统实际状态");
+                self.close_panel();
+                if let Err(error) = open_uri(kind.settings()) {
+                    self.feedback(&format!("系统设置也无法打开：{error}"));
+                }
+            }
+        }
         for _ in 0..16 {
             let Ok((key, size, image)) = self.icons.rx.try_recv() else {
                 break;
@@ -1374,6 +1397,11 @@ impl Controller {
                         continue;
                     }
                     self.notification_healthy = healthy;
+                    if healthy {
+                        self.notification_unready_since = None;
+                    } else if self.notification_unready_since.is_none() {
+                        self.notification_unready_since = Some(Instant::now());
+                    }
                     self.notification_status = message;
                     if !healthy {
                         self.suppress.restore_recent();
@@ -1400,10 +1428,9 @@ impl Controller {
                     if reset {
                         self.queue.reset();
                     }
-                    let before = self.queue.pending.len();
                     self.queue.snapshot(notices);
-                    if self.queue.pending.len() > before {
-                        self.suppress.last_new = Some(Instant::now());
+                    for notice in &self.queue.pending {
+                        self.suppress.expect_new_card(notice);
                     }
                     received_logos = Some(logos);
                 }
@@ -1485,41 +1512,71 @@ impl Controller {
                 banner.invalidate();
             }
         }
+        self.suppress.retain_cards(
+            self.queue
+                .pending
+                .iter()
+                .chain(self.queue.visible.iter().map(|banner| &banner.notice)),
+        );
         self.process_suppression();
         Ok(())
     }
+    fn disable_suppression(&mut self, reason: &str) {
+        self.suppress.disable(reason);
+        self.config.notifications.hide_native_toasts = false;
+        self.config.notifications.suppression_disabled_reason = Some(reason.into());
+        self.config.notifications.validated_environment = None;
+        let _ = self.store.save(&self.config);
+        self.settings.populate(&self.config, true);
+        self.update_status();
+    }
     fn process_suppression(&mut self) {
-        let may_suppress = self.notification_healthy
+        if self.config.notifications.enabled
             && !self.locked
-            && self.banners.iter().any(|b| b.shown && b.canvas.is_some())
+            && !self.notification_healthy
+            && self
+                .notification_unready_since
+                .is_some_and(|at| at.elapsed() > Duration::from_secs(10))
+            && self.config.notifications.hide_native_toasts
+        {
+            self.disable_suppression(
+                "通知读取连续 10 秒未就绪，已放行原生横幅；检查日志后可重新启用",
+            );
+        }
+        let may_suppress = !self.locked
             && self.config.notifications.enabled
-            && (self.config.notifications.hide_native_toasts
-                && self.suppress.qualified(&self.config.notifications)
-                || self
-                    .suppress
-                    .probe
-                    .as_ref()
-                    .is_some_and(|p| p.read && p.started.elapsed() < Duration::from_secs(20)));
+            && self.config.notifications.hide_native_toasts
+            && self.suppress.disabled_reason.is_none();
+        self.suppress.record_state_health(self.notification_healthy);
         if may_suppress && !self.suppression_armed {
             match self.store.arm_suppression() {
-                Ok(()) => self.suppression_armed = true,
-                Err(e) => {
-                    self.config.notifications.hide_native_toasts = false;
-                    self.config.notifications.validated_environment = None;
-                    self.suppress.probe = None;
-                    self.suppress.restore_recent();
-                    let _ = self.store.save(&self.config);
-                    self.feedback(&format!("无法写入恢复标记，自动抑制已禁用：{e}"));
+                Ok(()) => {
+                    self.suppression_armed = true;
+                    for raw in desktop::shell_candidates() {
+                        if let Some(hooks) = &mut self.hooks {
+                            hooks.watch_shell(hwnd(raw));
+                        }
+                        if self.suppress.candidate(hwnd(raw)) {
+                            self.feed.request_refresh();
+                        }
+                    }
                 }
+                Err(e) => self.disable_suppression(&format!("无法写入恢复标记：{e}")),
             }
         }
         self.suppress.tick(
             &self.config.notifications,
-            self.suppression_armed
-                && self.notification_healthy
-                && !self.locked
-                && self.banners.iter().any(|b| b.shown && b.canvas.is_some()),
+            self.suppression_armed && !self.locked,
         );
+        if self.config.notifications.hide_native_toasts
+            && let Some(reason) = self.suppress.disabled_reason.clone()
+        {
+            self.disable_suppression(&reason);
+        }
+        if !self.config.notifications.hide_native_toasts && self.suppression_armed {
+            self.store.disarm_suppression();
+            self.suppression_armed = false;
+        }
     }
     fn handle(&mut self, message: &MSG) -> bool {
         let mut relayed;
@@ -1574,7 +1631,6 @@ impl Controller {
                             TOAST => self.process_suppression(),
                             CORNER => self.hot_corner()?,
                             FEEDBACK => {} // after_message 只在到期时撤销提示并重绘一次。
-                            ISLAND_SETTLE => self.follow()?,
                             _ => {}
                         }
                         Ok(())
@@ -1604,24 +1660,40 @@ impl Controller {
                     let mut follow = false;
                     let mut foreground = false;
                     for (kind, raw) in events {
-                        if (self.suppress.probe.is_some()
-                            || self.config.notifications.hide_native_toasts
-                                && self.suppress.qualified(&self.config.notifications))
+                        if let Some(hooks) = &mut self.hooks {
+                            hooks.watch_shell(hwnd(raw));
+                        }
+                        if self.config.notifications.enabled
+                            && !self.locked
                             && [
                                 EVENT_OBJECT_CREATE,
                                 EVENT_OBJECT_SHOW,
                                 EVENT_OBJECT_NAMECHANGE,
                                 EVENT_OBJECT_UNCLOAKED,
+                                EVENT_OBJECT_LOCATIONCHANGE,
                             ]
                             .contains(&kind)
+                            && self.suppress.candidate(hwnd(raw))
                         {
-                            self.suppress.candidate(hwnd(raw));
+                            self.feed.request_refresh();
+                            self.process_suppression();
                         }
                         foreground |= kind == EVENT_SYSTEM_FOREGROUND;
                         if Some(raw) == self.island {
                             follow = true;
+                            if [
+                                EVENT_OBJECT_HIDE,
+                                EVENT_OBJECT_CLOAKED,
+                                EVENT_SYSTEM_MINIMIZESTART,
+                                EVENT_OBJECT_DESTROY,
+                            ]
+                            .contains(&kind)
+                            {
+                                self.tail.hide();
+                                self.overflow.hide();
+                                self.popup = None;
+                            }
                             if kind == EVENT_OBJECT_DESTROY {
-                                self.island_gate = IslandGate::default();
                                 self.discover_island = true;
                             }
                         } else if [
@@ -1656,7 +1728,9 @@ impl Controller {
                             self.apps_dirty = true;
                         }
                     }
-                    if follow && let Err(error) = self.follow() {
+                    if (follow || foreground)
+                        && let Err(error) = self.follow()
+                    {
                         self.feedback(&error.to_string());
                     }
                     if foreground {
@@ -1687,6 +1761,7 @@ impl Controller {
                 WM_WTSSESSION_CHANGE => {
                     if message.wParam.0 as u32 == WTS_SESSION_LOCK {
                         self.locked = true;
+                        self.suppress.record("暂停：会话锁定");
                         self.configure_mouse();
                         self.corner_changed();
                         self.feed.pause(true);
@@ -1705,6 +1780,7 @@ impl Controller {
                         }
                     } else if message.wParam.0 as u32 == WTS_SESSION_UNLOCK {
                         self.locked = false;
+                        self.notification_unready_since = Some(Instant::now());
                         self.feed.pause(!self.config.notifications.enabled);
                         self.apps_dirty = true;
                         self.discover_island = true;
@@ -1809,6 +1885,9 @@ impl Controller {
                         // 任何图形错误都会撤销抑制资格；不能让原生横幅隐藏而卡片无法绘制。
                         self.suppress.probe = None;
                         self.config.notifications.hide_native_toasts = false;
+                        self.config.notifications.suppression_disabled_reason =
+                            Some("通知绘制失败；检查日志后可重新启用".into());
+                        self.suppress.record("已自动停用：自定义通知绘制失败");
                         self.config.notifications.validated_environment = None;
                         let _ = self.store.save(&self.config);
                         for surface in [&mut self.tail, &mut self.panel, &mut self.overflow]
@@ -1937,6 +2016,21 @@ impl Controller {
                     self.backend.set_drag(false);
                     return true;
                 }
+                WM_MOUSEWHEEL if index == 1 && self.device_selection.kind.is_some() => {
+                    let delta = ((message.wParam.0 >> 16) as u16) as i16;
+                    let max = self
+                        .device_page
+                        .as_ref()
+                        .map(|p| p.rows.len().saturating_sub(VISIBLE_ROWS))
+                        .unwrap_or(0);
+                    self.device_scroll = if delta < 0 {
+                        (self.device_scroll + 1).min(max)
+                    } else {
+                        self.device_scroll.saturating_sub(1)
+                    };
+                    self.panel.invalidate();
+                    return true;
+                }
                 WM_MOUSEWHEEL if index == 2 => {
                     let delta = ((message.wParam.0 >> 16) as u16) as i16;
                     if delta < 0 {
@@ -1991,6 +2085,10 @@ impl Controller {
                     })
                     .map_err(|e| e.to_string())
             }
+            settings::OPEN_TOAST_LOG => {
+                self.suppress.record("用户打开隐藏日志");
+                open_file(self.suppress.log_path()).map_err(|e| e.to_string())
+            }
             settings::OPEN_CONFIG => open_file(&self.store.path).map_err(|e| e.to_string()),
             settings::TEST => notification::test_toast().map_err(|e| e.to_string()),
             settings::PROBE => {
@@ -2000,10 +2098,10 @@ impl Controller {
                             .into(),
                     );
                 }
-                let mut disabled = self.config.clone();
-                disabled.notifications.hide_native_toasts = false;
-                disabled.notifications.validated_environment = None;
-                self.apply(disabled)?;
+                let mut enabled = self.config.clone();
+                enabled.notifications.hide_native_toasts = true;
+                enabled.notifications.suppression_disabled_reason = None;
+                self.apply(enabled)?;
                 self.suppress.start_probe().map_err(|e| e.to_string())?;
                 self.feedback("20 秒内观察自定义卡片和原生横幅，再检查开始菜单/通知中心；正常后点“确认测试通过”");
                 Ok(())
@@ -2017,13 +2115,13 @@ impl Controller {
                 });
                 if !passed {
                     self.suppress.probe = None;
-                    return Err("测试未满足：监听读到测试通知、自定义卡片出现、识别并隐藏原生横幅。此环境保持禁用".into());
+                    return Err("辅助测试尚未满足读取/绘制/实际隐藏条件；自动隐藏由开关独立控制，请查看隐藏日志".into());
                 }
                 let confirm = unsafe {
                     MessageBoxW(
                         Some(self.settings.hwnd),
                         w!(
-                            "请确认：测试卡片正常、原生横幅被隐藏，开始菜单和通知中心正常。\n此为兼容机制，仍可能闪现或因更新失效；请按文档继续验证正常退出和强制结束。\n是否为当前系统保存测试资格？"
+                            "请确认：测试卡片正常、原生横幅被隐藏，开始菜单和通知中心正常。\n此为兼容机制，仍可能闪现或因更新失效；请按文档继续验证正常退出和强制结束。\n是否记录本次辅助测试结果？"
                         ),
                         w!("本机通知兼容验证"),
                         MB_YESNO | MB_ICONQUESTION,
@@ -2032,6 +2130,7 @@ impl Controller {
                 if confirm == IDYES {
                     let mut config = self.config.clone();
                     config.notifications.validated_environment = self.suppress.fingerprint.clone();
+                    config.notifications.suppression_disabled_reason = None;
                     config.notifications.hide_native_toasts = true;
                     self.apply(config)?;
                 }
@@ -2064,6 +2163,25 @@ impl Controller {
     fn dispatch(&mut self, action: Action, x: Option<f32>) {
         let result: Result<()> = (|| {
             match action {
+                Action::OpenDevices(kind) => self.select_device_page(Some(kind)),
+                Action::DeviceBack => self.select_device_page(None),
+                Action::DeviceRefresh => self.select_device_page(self.device_selection.kind),
+                Action::DeviceRow(operation) => {
+                    if let device_lists::Operation::Settings(kind) = operation {
+                        self.close_panel();
+                        open_uri(kind.settings())?;
+                    } else if self
+                        .device_worker
+                        .run(self.device_selection.epoch, operation)
+                    {
+                        if let Some(page) = &mut self.device_page {
+                            page.status = "已提交请求，等待系统报告结果…".into();
+                        }
+                        self.panel.invalidate();
+                    } else {
+                        self.feedback("设备控制繁忙，请稍后重试或打开系统设置");
+                    }
+                }
                 Action::Toggle => self.toggle_panel(true)?,
                 Action::Settings => self.show_settings(),
                 Action::Uri(uri) => {
@@ -2213,7 +2331,11 @@ impl Controller {
     fn key(&mut self, index: usize, key: u32) {
         if key == VK_ESCAPE.0 as u32 {
             if index == 1 {
-                self.close_panel();
+                if self.device_selection.kind.is_some() {
+                    self.select_device_page(None);
+                } else {
+                    self.close_panel();
+                }
             } else if index == 2 {
                 self.popup = None;
                 self.overflow.hide();
@@ -2323,6 +2445,9 @@ impl Controller {
             probe.custom_shown = true;
         }
         if index >= 3 {
+            if let Some(banner) = self.queue.visible.get(index - 3) {
+                self.suppress.rendered(&banner.notice);
+            }
             self.process_suppression();
         }
         Ok(())
@@ -2392,6 +2517,10 @@ impl Controller {
         }
     }
     fn draw_panel(&mut self) {
+        if let Some(kind) = self.device_selection.kind {
+            self.draw_device_page(kind);
+            return;
+        }
         let s = &mut self.panel;
         let c = s.canvas.as_ref().unwrap();
         let v = &self.snapshot;
@@ -2429,8 +2558,20 @@ impl Controller {
                 if active { WHITE } else { [1., 1., 1., 0.16] },
             );
             c.glyph(glyph, 36., y + 22., 15., if active { BLUE } else { WHITE });
-            c.text(title, bounds(56., y + 5., 100., 18.), 12., true, WHITE);
-            c.text(detail, bounds(56., y + 22., 100., 17.), 10.2, false, MUTED);
+            c.text(
+                title,
+                bounds(56., y + 5., if index == 5 { 100. } else { 80. }, 18.),
+                12.,
+                true,
+                WHITE,
+            );
+            c.text(
+                detail,
+                bounds(56., y + 22., if index == 5 { 100. } else { 80. }, 17.),
+                10.2,
+                false,
+                MUTED,
+            );
         }
         c.capsule(bounds(180., 14., 154., 144.), 24., false);
         if let Some(art) = &v.media_art {
@@ -2546,6 +2687,9 @@ impl Controller {
         c.text("编辑控制…", bounds(54., 432., 100., 28.), 10.8, true, WHITE);
         c.text("系统设置", bounds(215., 432., 90., 28.), 10.8, true, WHITE);
         c.glyph(Glyph::Chevron, 316., 446., 10., MUTED);
+        for (x, y) in [(154., 36.), (154., 86.), (316., 245.)] {
+            c.glyph(Glyph::Chevron, x, y, 10.5, MUTED);
+        }
         for (r, action, label) in [
             (bounds(14., 14., 158., 44.), Action::Wifi, "Wi-Fi 开关"),
             (bounds(14., 64., 158., 44.), Action::Bluetooth, "蓝牙开关"),
@@ -2595,6 +2739,142 @@ impl Controller {
             ),
         ] {
             s.add(r, action, label);
+        }
+        for (x, y, kind, label) in [
+            (154., 36., Kind::Wifi, "打开 Wi-Fi 网络列表"),
+            (154., 86., Kind::Bluetooth, "打开蓝牙设备列表"),
+            (316., 245., Kind::Audio, "打开声音输出列表"),
+        ] {
+            s.add(
+                bounds(
+                    x - 18.,
+                    y - if kind == Kind::Audio { 13. } else { 20. },
+                    36.,
+                    if kind == Kind::Audio { 26. } else { 40. },
+                ),
+                Action::OpenDevices(kind),
+                label,
+            );
+        }
+    }
+    fn draw_device_page(&mut self, kind: Kind) {
+        let s = &mut self.panel;
+        let c = s.canvas.as_ref().unwrap();
+        let mut hits = Vec::new();
+        c.begin();
+        c.shell(bounds(0., 0., 348., 474.), 26.);
+        c.line(28., 19., 21., 26., 1.8, WHITE);
+        c.line(21., 26., 28., 33., 1.8, WHITE);
+        c.text(kind.title(), bounds(42., 12., 210., 28.), 15., true, WHITE);
+        c.capsule(bounds(268., 12., 64., 28.), 14., s.hover_hit == Some(1));
+        c.text("刷新", bounds(282., 12., 48., 28.), 11., true, WHITE);
+        hits.push((
+            bounds(12., 10., 244., 32.),
+            Action::DeviceBack,
+            ("返回控制中心").to_owned(),
+        ));
+        hits.push((
+            bounds(268., 12., 64., 28.),
+            Action::DeviceRefresh,
+            ("刷新当前列表").to_owned(),
+        ));
+        let status = self
+            .device_page
+            .as_ref()
+            .map(|p| p.status.as_str())
+            .unwrap_or("正在读取…关闭此页后停止列表采样");
+        c.paragraph(status, bounds(16., 50., 316., 38.), 10.2, false, MUTED);
+        if let Some(page) = &self.device_page {
+            if page.rows.is_empty() {
+                c.text(
+                    "没有可显示设备，请打开系统设置检查",
+                    bounds(24., 100., 300., 30.),
+                    12.,
+                    false,
+                    MUTED,
+                );
+            }
+            for (index, row) in page
+                .rows
+                .iter()
+                .skip(self.device_scroll)
+                .take(VISIBLE_ROWS)
+                .enumerate()
+            {
+                let y = 94. + index as f32 * 46.;
+                c.capsule(
+                    bounds(14., y, 320., 44.),
+                    15.,
+                    s.hover_hit == Some(index + 2),
+                );
+                c.dot(
+                    35.,
+                    y + 22.,
+                    13.,
+                    if row.active {
+                        WHITE
+                    } else {
+                        [1., 1., 1., 0.14]
+                    },
+                );
+                c.glyph(
+                    match kind {
+                        Kind::Wifi => Glyph::Wifi,
+                        Kind::Bluetooth => Glyph::Bluetooth,
+                        Kind::Audio => Glyph::Speaker,
+                    },
+                    35.,
+                    y + 22.,
+                    14.,
+                    if row.active { BLUE } else { WHITE },
+                );
+                c.text(&row.title, bounds(56., y + 3., 260., 20.), 12., true, WHITE);
+                c.text(
+                    &row.detail,
+                    bounds(56., y + 23., 260., 18.),
+                    10.2,
+                    false,
+                    MUTED,
+                );
+                hits.push((
+                    bounds(14., y, 320., 44.),
+                    Action::DeviceRow(row.operation.clone()),
+                    row.title.clone(),
+                ));
+            }
+        }
+        if let Some(page) = &self.device_page
+            && page.rows.len() > VISIBLE_ROWS
+        {
+            c.text(
+                &format!(
+                    "滚轮查看更多（{}–{} / {}）",
+                    self.device_scroll + 1,
+                    (self.device_scroll + VISIBLE_ROWS).min(page.rows.len()),
+                    page.rows.len()
+                ),
+                bounds(20., 414., 310., 16.),
+                9.8,
+                false,
+                MUTED,
+            );
+        }
+        c.capsule(bounds(14., 432., 320., 28.), 14., false);
+        c.text(
+            "打开 Windows 系统设置",
+            bounds(62., 432., 240., 28.),
+            11.,
+            true,
+            WHITE,
+        );
+        c.glyph(Glyph::Chevron, 316., 446., 10., MUTED);
+        hits.push((
+            bounds(14., 432., 320., 28.),
+            Action::Uri(kind.settings()),
+            ("打开系统设置").to_owned(),
+        ));
+        for (r, action, label) in hits {
+            s.add(r, action, &label);
         }
     }
     fn draw_overflow(&mut self) {
@@ -2772,3 +3052,8 @@ fn monitor_dpi(monitor: HMONITOR) -> u32 {
 // 主要修改内容：通知来源切换先清旧基线，兼容测试接受 WinRT 或数据库健康状态。
 // 修改目的：无身份兜底不重放历史或误把来源切换当成新通知。
 // 完成后简述：保持玻璃、岛隐藏、亮度及渲染资源生命周期。
+
+// 编号：5：修改
+// 主要修改内容：自动隐藏事件直达、250ms 读取触发、200ms 核实与用户目录日志；展开照常跟随，设置前后重查可见性；三类设备箭头二级页。
+// 修改目的：修复五项本机反馈中的门控、延迟和尾巴残留。
+// 完成后简述：隐藏失败/健康超时持久化原因，旧测试仅辅助，保留资源释放。

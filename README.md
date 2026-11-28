@@ -2,17 +2,19 @@
 
 为「岛仔」灵动岛配套的 Windows 11 独立控制中心小程序。不修改岛仔本身。
 
+当前版本 **0.1.3**，五项本机反馈修复见 [修复与验收依据](docs/V013-FEEDBACK.md)。
+
 ## 已实现的功能
 
-- 按窗口标题「岛仔」定位灵动岛，在岛右侧贴一个控制中心小点；岛隐藏时，小点和程序图标一起隐藏
+- 按窗口标题「岛仔」定位灵动岛，在岛右侧贴一个控制中心小点；岛整体隐藏时，小点和程序图标一起隐藏；岛展开仍显示并跟随
 - 小点右侧并排显示最近激活的程序图标（默认 3 个，可设置），其余收成「+N」下拉；单击图标切换窗口
-- 控制中心面板：Wi-Fi、蓝牙、媒体、亮度、音量、电池、网络、省电、截图。不含勿扰、夜间模式、飞行模式。也可通过右上角热区或 `Win+Alt+C` 唤出
+- 控制中心面板：Wi-Fi/蓝牙/声音右侧箭头打开二级列表，支持保存网络连接/断开、蓝牙配对列表及系统设置、默认输出切换；媒体、亮度、音量、电池、网络、省电、截图。不含勿扰、夜间模式、飞行模式。也可通过右上角热区或 `Win+Alt+C` 唤出
 - 自定义系统通知：优先通过 `UserNotificationListener`，不可用时读取系统通知库的只读快照，显示独立卡片；右上（默认）、岛下居中、右下三种位置，支持停留时长和堆叠
 - TOML 设置、通知/无线电授权、候选窗口选择、原生 toast 兼容测试、标准 Inno Setup 安装包和 GitHub Actions
 
 本程序不改动 Windows 任务栏，不修改岛仔，只复制系统通知数据库及 WAL/SHM 到自有缓存后只读查询，不改写源库或删除系统通知。代码采用 Rust + Win32/COM/WinRT + Direct2D/DirectWrite/DirectComposition，Windows 11 x64。
 
-0.1.1 对照 MacDock v3.2.0 修复玻璃合成、通知图标/排版、岛展开隐藏及亮度拖动，详见 [本轮修复说明](docs/UI-REPAIR.md)。Windows 上已反馈的旧版问题与本轮待复验项分开记录，不能仅凭编译宣称视觉完全一致。
+沿用 MacDock v3.2.0 风格的玻璃合成与亮度去抖，历史视觉修复见 [说明](docs/UI-REPAIR.md)；0.1.3 已取消展开隐藏。Windows 上已反馈的旧版问题与本轮待复验项分开记录，不能仅凭编译宣称视觉完全一致。
 
 ## 当前验证结论
 
@@ -20,7 +22,7 @@
 
 常驻路径使用事件唤醒，面板关闭停止后台系统采样，隐藏浮层释放交换链；具体间隔、缓存上限和待执行的 Windows 测量见 [资源占用说明](docs/PERFORMANCE.md)。当前没有 Windows 占用实测，不能承诺具体 CPU/内存数值。
 
-原生 toast 自动抑制为兼容模式，默认关闭：必须通知监听正常、本机测试通过、显式开启且 OS build/补丁/语言/程序版本资格匹配才运行。无法识别的横幅放行；不保证零闪现或所有版本可用。省电卡片读取真实状态，点击打开 Windows 设置，不切换电源计划。
+原生 toast 使用自动兼容隐藏，默认启用，旧配置一次性迁移；不再要求先点确认测试或匹配指纹。识别后立即隐藏/移出可视区，仅操作已识别 toast；未绘制自家卡片、反复失败、目标改变等自动停用并保存原因。可在设置关闭或查看 `%LOCALAPPDATA%\DaozaiCC\logs\toast-hide.log`（实际完整路径在设置中）。可能闪现/被系统更新影响，Windows 本机仍需验收。省电保持真实状态＋只打开系统设置。
 
 ## 构建与安装
 
@@ -40,7 +42,7 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK
 # ./packaging/Build-Setup.ps1 -IsccPath '路径\ISCC.exe'
 ```
 
-安装与通知细节见 [0.1.2 说明](docs/SETUP-NOTIFICATIONS.md)。版本 **0.1.2**，生成 `dist/DaozaiCC-Setup-0.1.2-x64.exe`、`dist/daozai-cc.exe`、便携 ZIP、`SHA256.txt` 和依赖许可证。Setup 使用 `PrivilegesRequired=lowest`，默认安装到 `%LOCALAPPDATA%\Programs\DaozaiCC`，创建开始菜单快捷方式；桌面快捷方式和开机自启均可选，默认不勾。自启仅写 HKCU Run 项，卸载清理安装文件、快捷方式、自启和自有 AUMID 项，保留用户配置。无需证书和包身份；普通 EXE 直接运行也可工作。
+安装与通知细节见 [安装与通知说明](docs/SETUP-NOTIFICATIONS.md)。版本 **0.1.3**，生成 `dist/DaozaiCC-Setup-0.1.3-x64.exe`、`dist/daozai-cc.exe`、便携 ZIP、`SHA256.txt` 和依赖许可证。Setup 使用 `PrivilegesRequired=lowest`，默认安装到 `%LOCALAPPDATA%\Programs\DaozaiCC`，创建开始菜单快捷方式；桌面快捷方式和开机自启均可选，默认不勾。自启仅写 HKCU Run 项，卸载清理安装文件、快捷方式、自启和自有 AUMID 项，保留用户配置。无需证书和包身份；普通 EXE 直接运行也可工作。
 
 工作流 [.github/workflows/build.yml](.github/workflows/build.yml) 使用 `windows-latest`，通过 Chocolatey 安装 Inno Setup、执行 Windows 测试及构建；主产物为 Setup.exe，artifact 名 `DaozaiCC-Windows-x64`，同时含 EXE、便携包、校验值和许可证。仅上传 artifact，不创建 Release、不修改计费或远程设置。本次 Linux 未生成安装器、未运行 Windows UI。
 
@@ -55,7 +57,7 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK
 - 面板支持 Tab/上下移动焦点、Enter/空格操作、左右调整滑块、Esc 关闭。
 - 截图调用 Windows 截图工具；省电调用 Windows 设置。
 - 通知自动选择路径，“通知路径/授权”显示当前授权说明；无线电操作被拒绝时点击“无线电授权”。
-- 设置支持图标个数、三种通知位置、停留秒数、并发卡片数、热键、热区、岛标题、进程提示与锚点偏移。
+- 设置支持图标个数、三种通知位置、通知显示时长（秒）、并发卡片数、热键、热区、岛标题、进程提示与锚点偏移。
 
 可用参数：`--settings`、`--config 路径`、`--test-notification`、`--help`。相对配置路径以 EXE 目录解析，默认使用 Windows Known Folder 用户数据目录 `%LOCALAPPDATA%\DaozaiCC`。不要将自定义配置放在只读安装目录内。
 
@@ -93,3 +95,5 @@ Windows 安装 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK
 <!-- 编号：3：修改；主要修改内容：增加 0.1.1 视觉/亮度修复入口并同步安装包版本；修改目的：说明真实修复范围和实机待验收；完成后简述：不将类型检查当作外观验证。 -->
 
 <!-- 编号：4：修改；主要修改内容：默认改为 0.1.2 普通 EXE/Inno Setup、双路径通知、旧包迁移和快照隐私说明；修改目的：实现用户确认的免证书交付；完成后简述：明确本地/CI 产物及待实机限制。 -->
+
+<!-- 编号：5：修改；主要修改内容：同步 0.1.3、自动隐藏/诊断、低延迟、展开跟随和二级列表；修改目的：按本机反馈更新默认行为与使用方法；完成后简述：明确蓝牙设置降级和 Windows 待验收。 -->

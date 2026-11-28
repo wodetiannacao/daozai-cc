@@ -1,13 +1,13 @@
-# 0.1.2：普通 EXE、Inno Setup 与无身份通知
+# 0.1.3：普通 EXE、Inno Setup 与无身份通知
 
-用户已确认本轮变更 1A/2A：不再以 MSIX/证书作为默认安装及通知前提，允许读取通知库快照。此前文档中“禁止通知数据库”“需要 MSIX”是旧版本历史，本页与 README 的当前行为优先。3A 省电真实状态及设置入口、功能取舍、玻璃样式、亮度去抖、岛展开隐藏不变。
+用户已确认本轮变更 1A/2A：不再以 MSIX/证书作为默认安装及通知前提，允许读取通知库快照。此前文档中“禁止通知数据库”“需要 MSIX”是旧版本历史，本页与 README 的当前行为优先。3A 省电真实状态及设置入口、功能取舍、玻璃样式、亮度去抖、岛展开现在仍显示，整体隐藏才跟随隐藏，详见 V013-FEEDBACK.md。
 
 ## 安装与发布
 
-- Rust 版本 0.1.2，Setup 版本 0.1.2，EXE 清单数值版本 0.1.2.0。主脚本 `packaging/Build-Setup.ps1`：Windows 构建带图标和 asInvoker/DPI manifest 的 EXE，静态 CRT，收集项目/MacDock/Cargo 许可，调用 Inno Setup 6 的 ISCC。
+- Rust 版本 0.1.3，Setup 版本 0.1.3，EXE 清单数值版本 0.1.3.0。主脚本 `packaging/Build-Setup.ps1`：Windows 构建带图标和 asInvoker/DPI manifest 的 EXE，静态 CRT，收集项目/MacDock/Cargo 许可，调用 Inno Setup 6 的 ISCC。
 - `packaging/DaozaiCC.iss` 使用固定自有 AppId、`PrivilegesRequired=lowest`，默认 `{localappdata}\Programs\DaozaiCC`；用户开始菜单快捷方式始终创建。桌面/自启均为默认不勾的附加任务，每次安装需按意愿选择。HKCU Run 的命令路径带引号，取消选项移除旧值；卸载清安装文件、快捷方式、Run 和自有 AUMID 注册，不清用户 TOML。
 - 自启仅用户级；不安装服务、不提权、不操作任务栏。运行中升级/卸载请先从设置退出，Inno 的 Restart Manager 可提示关闭占用文件的程序；不移植 MacDock 自定义安装器的进程强杀。
-- 默认产物 `dist/DaozaiCC-Setup-0.1.2-x64.exe`、`dist/daozai-cc.exe`、`dist/DaozaiCC-0.1.2-x64-portable.zip`、`SHA256.txt` 和 `licenses/`。便携 ZIP 包含全部许可证；分发裸 EXE 时应同时分发许可文件。
+- 默认产物 `dist/DaozaiCC-Setup-0.1.3-x64.exe`、`dist/daozai-cc.exe`、`dist/DaozaiCC-0.1.3-x64-portable.zip`、`SHA256.txt` 和 `licenses/`。便携 ZIP 包含全部许可证；分发裸 EXE 时应同时分发许可文件。
 - CI `windows-latest` 执行 `choco install innosetup --yes --no-progress`、Windows 全目标测试和脚本，上传 artifact；Linux 作纯逻辑测试与 Windows 类型/Clippy 检查。不签名、不创建证书、不自动安装、不发 Release、不修改计费。无签名可能触发 SmartScreen/企业策略，这不等于需要信任自签证书。
 - 旧 MSIX 工具保留为非默认调试路径；Setup 不自动卸载旧包或读迁移旧包数据。旧用户应退出、备份配置、在系统设置卸载旧包，再安装和迁移 TOML。
 
@@ -27,7 +27,7 @@
 
 ## 事件与低占用
 
-通知后台仍使用条件变量和有界消息队列。兜底时另有阻塞目录监视线程：FindFirstChangeNotification＋WaitForMultipleObjects；目录写入/文件名/大小变化才唤醒，真实事件之后进入一次性 1 秒合并窗口。实际读取至多每秒一次，未变文件只复用快照结果，不反复复制/执行 SQL。
+通知后台仍使用条件变量和有界消息队列。兜底时另有阻塞目录监视线程：FindFirstChangeNotification＋WaitForMultipleObjects；目录写入/文件名/大小变化才唤醒，真实事件之后进入一次性 250ms 合并窗口。实际读取至多每 250ms 一次，未变文件只复用快照结果，不反复复制/执行 SQL。
 
 正常事件路径 30 秒权限/状态健康校验；WinRT 事件或目录监视不可用才降为 5 秒校验/尝试，目录注册失败 30 秒重试。关闭通知或锁屏立即通知后台停用目录句柄、清缓存并无限等待；已开始的复制/系统 API 可能完成一次，迟到结果按代次丢弃。控制中心关闭后仍需接收通知，因此不停止必要的通知监听，但继续停止系统控制采样及释放该面板渲染资源。
 
@@ -37,12 +37,14 @@ UI 的 5 秒维护、30 秒发现、可见面板 2 秒/硬件 10 秒、按需一
 
 普通 EXE 的“发送测试通知/开始抑制测试”使用 Win32 AUMID `DaozaiCC`，注册用户 `Software\Classes\AppUserModelId\DaozaiCC` 与必要的开始菜单 `DaozaiCC/岛仔控制中心.lnk`；这不是包身份。Setup 提前写入同样的标识和快捷方式，卸载删除；直接运行的便携版若测试后不再使用，可退出后仅删除上述自有项/快捷方式。移动便携 EXE 后再次自测会更新本程序自有快捷方式目标；不修改其他应用的快捷方式。
 
-WinEvent 创建/显示/名称/解 cloaking 事件提供 HWND 候选；严格核对 Windows 11、语言、精确标题、类名、受保护系统目录下 Shell 宿主及尺寸/位置。仍只用 ShowWindowAsync 隐藏，不移出屏幕，不操作任务栏。下一轮实际可见性核实通过才计入测试结果；资格指纹升为 `toast-v4-unpackaged`，旧资格自动失效。
+0.1.3 按已确认要求改为自动兼容隐藏，默认启用，旧配置一次性迁移；无测试/指纹前置。WinEvent 候选识别后立即 SW_HIDE＋异步移出屏幕，严格排除其它 Shell 功能窗和任务栏；200ms 核实，恢复核对同 PID/类及原显示器。三秒内无新卡片首绘、反复失败、目标变化、读取超时、绘制失败或会话异常会自动停用并写明原因。测试按钮仅辅助。
 
-必须两种读取路径之一健康、存在可绘制卡片、唯一测试被读到/绘制/实际隐藏、用户确认本机结果才可保存资格并开启。无法识别、读取/绘制失败、系统/版本变化或异常会话标记时放行原生横幅或撤销资格。它不是弹出前取消 API，可能双弹/闪现，数据库节流和快照也会带来延迟；不承诺在所有 Windows build 可用。
+用户数据下 `logs/toast-hide.log` 保存限量、脱敏的 API/候选诊断，设置显示完整路径并可打开。与 D 盘等自定义安装位置无关。识别/停用规则、恢复时限、日志字段和五项验收见 [V013-FEEDBACK.md](V013-FEEDBACK.md)。不是弹出前取消 API，不承诺零闪现或所有 Windows build 可用。
 
 系统通知数据库是未公开 schema；访问拒绝、活跃写入、加密/压缩载荷、系统更新等均可能使此兼容路径不可用。此时提示状态、禁用抑制，其它功能继续。微信自有弹窗不会因数据库兜底变成可读取的系统通知，仍不实现微信或手机通道。
 
 验收见 WINDOWS-ACCEPTANCE.md，真实结果见 VALIDATION.md。本 Linux 环境没有运行 Windows/Inno/系统通知库/真实 toast 隐藏；Windows CI 的合成库测试也不能代替实机验证。
 
 <!-- 编号：1：新增；主要修改内容：说明 0.1.2 安装器、无身份双来源、快照隐私/限制和事件调度；修改目的：使已确认改方案可审计；完成后简述：明确旧方案历史、降级与 Windows 待验收。 -->
+
+<!-- 编号：2：修改；主要修改内容：同步 0.1.3 交付、250ms 调度、自动隐藏/诊断及展开策略；修改目的：当前说明不再要求旧手动资格；完成后简述：保留只读快照与安装路径规则。 -->

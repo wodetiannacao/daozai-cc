@@ -24,7 +24,7 @@ use windows::{
         Foundation::*,
         Globalization::*,
         Graphics::Gdi::*,
-        System::{Registry::*, SystemInformation::*, WinRT::*},
+        System::{Registry::*, WinRT::*},
         UI::WindowsAndMessaging::*,
     },
     core::*,
@@ -53,6 +53,7 @@ pub struct Feed {
     paused: Arc<AtomicBool>,
     wanted_logos: Arc<Mutex<Vec<String>>>,
     watcher: Option<Arc<super::notification_db::Watcher>>,
+    force_snapshot: Arc<AtomicBool>,
 }
 impl Feed {
     pub fn start(wake: Wake, initially_paused: bool) -> Self {
@@ -70,6 +71,8 @@ impl Feed {
             .ok()
             .map(Arc::new);
         let worker_watcher = watcher.clone();
+        let force_snapshot = Arc::new(AtomicBool::new(false));
+        let worker_force = force_snapshot.clone();
         thread::spawn(move || {
             if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
                 let _ = tx.send(Event::State {
@@ -137,13 +140,13 @@ impl Feed {
                 let wanted_changed = wanted != previous_wanted;
                 previous_wanted.clone_from(&wanted);
                 let mut logos_changed = false;
-                // 所有来源的真实事件合并成至多一秒一次查询；等待可被暂停/停止打断。
+                // 所有来源的真实事件合并成至多 250ms 一次查询；等待可被暂停/停止打断。
                 let mut stopping = false;
-                while last_attempt.elapsed() < Duration::from_secs(1)
+                while last_attempt.elapsed() < Duration::from_millis(250)
                     && !pausing.load(Ordering::Acquire)
                 {
                     if !changed.wait(Some(
-                        Duration::from_secs(1).saturating_sub(last_attempt.elapsed()),
+                        Duration::from_millis(250).saturating_sub(last_attempt.elapsed()),
                     )) {
                         stopping = true;
                         break;
@@ -186,6 +189,9 @@ impl Feed {
                         ("WinRT", Ok(notices))
                     }
                     _ => {
+                        if worker_force.swap(false, Ordering::AcqRel) {
+                            database.invalidate_snapshot();
+                        }
                         if let Some(watcher) = &worker_watcher {
                             watcher.enable(true);
                         }
@@ -298,6 +304,7 @@ impl Feed {
             paused,
             wanted_logos,
             watcher,
+            force_snapshot,
         }
     }
     /// 必须从当前前台 UI/STA 调用；完成回调只传普通字符串，不阻塞消息循环。
@@ -325,6 +332,12 @@ impl Feed {
                 signal.notify();
             })
     }
+    pub fn request_refresh(&self) {
+        if !self.paused.load(Ordering::Acquire) {
+            self.force_snapshot.store(true, Ordering::Release);
+            self.signal.notify();
+        }
+    }
     pub fn request_logos(&self, mut ids: Vec<String>) {
         ids.truncate(5);
         ids.sort();
@@ -346,6 +359,7 @@ impl Feed {
             return;
         }
         if paused {
+            self.force_snapshot.store(false, Ordering::Release);
             if let Some(watcher) = &self.watcher {
                 watcher.enable(false);
             }
@@ -539,7 +553,7 @@ pub fn environment() -> Option<String> {
             return None;
         }
         Some(format!(
-            "{build}.{ubr}:{language:04x}:{}:toast-v4-unpackaged",
+            "{build}.{ubr}:{language:04x}:{}:toast-v5-auto",
             env!("CARGO_PKG_VERSION")
         ))
     }
@@ -552,33 +566,81 @@ pub struct Probe {
     pub custom_shown: bool,
     pub hidden: usize,
 }
+#[derive(Clone)]
+struct HiddenToast {
+    pid: u32,
+    class: String,
+    original: daozai_cc_core::layout::Rect,
+    dpi: u32,
+    revivals: u8,
+    at: Instant,
+    checked: Instant,
+    attempts: u8,
+    verified: bool,
+    delivered: bool,
+}
 pub struct Suppressor {
     pub fingerprint: Option<String>,
     pub probe: Option<Probe>,
     pending: HashMap<isize, Instant>,
-    hidden: HashMap<isize, (u32, Instant)>,
-    pub last_new: Option<Instant>,
+    hidden: HashMap<isize, HiddenToast>,
+    pub disabled_reason: Option<String>,
+    failures: u8,
+    log: super::toast_log::ToastLog,
+    logged: daozai_cc_core::cache::Cache<isize, (String, Instant)>,
+    last_state: String,
+    last_health: Option<bool>,
+    last_render: Option<Instant>,
+    new_cards: HashSet<(String, u64, i64)>,
 }
 impl Suppressor {
-    pub fn new() -> Self {
+    pub fn new(path: std::path::PathBuf) -> Self {
         Self {
             fingerprint: environment(),
             probe: None,
             pending: HashMap::new(),
             hidden: HashMap::new(),
-            last_new: None,
+            disabled_reason: None,
+            failures: 0,
+            log: super::toast_log::ToastLog { path },
+            logged: daozai_cc_core::cache::Cache::new(64, 128 * 1024),
+            last_state: String::new(),
+            last_health: None,
+            last_render: None,
+            new_cards: HashSet::new(),
         }
     }
-    pub fn qualified(&self, config: &Notifications) -> bool {
-        self.fingerprint.is_some() && config.validated_environment == self.fingerprint
+    pub fn log_path(&self) -> &std::path::Path {
+        &self.log.path
+    }
+    pub fn record_state_health(&mut self, healthy: bool) {
+        if self.last_health != Some(healthy) {
+            self.log.write(&format!("listener_healthy={healthy}"));
+            self.last_health = Some(healthy);
+        }
+    }
+    pub fn record(&self, text: &str) {
+        self.log.write(text);
+    }
+    /// 保留给辅助测试界面；旧指纹不再挡住自动隐藏。
+    pub fn qualified(&self, _: &Notifications) -> bool {
+        true
+    }
+    pub fn reset(&mut self) {
+        self.disabled_reason = None;
+        self.failures = 0;
+        self.new_cards.clear();
+        self.last_render = None;
+        self.last_state.clear();
+    }
+    pub fn disable(&mut self, reason: &str) {
+        if self.disabled_reason.is_none() {
+            self.log.write(&format!("已自动停用 reason={reason}"));
+            self.disabled_reason = Some(reason.into());
+            self.restore_recent();
+        }
     }
     pub fn start_probe(&mut self) -> Result<()> {
-        if self.fingerprint.is_none() {
-            return Err(Error::new(
-                E_FAIL,
-                "此系统版本或界面语言不在兼容识别范围（仅 Windows 11 简体中文/英语）",
-            ));
-        }
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -597,74 +659,400 @@ impl Suppressor {
         }
         Ok(())
     }
-    pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+    pub fn retain_cards<'a>(&mut self, notices: impl Iterator<Item = &'a Notice>) {
+        let active: HashSet<_> = notices.map(Notice::key).collect();
+        self.new_cards.retain(|key| active.contains(key));
     }
-    pub fn candidate(&mut self, window: HWND) {
-        if self.pending.len() < 32 && is_toast(window) {
-            self.pending.insert(window.0 as isize, Instant::now());
+    pub fn expect_new_card(&mut self, notice: &Notice) {
+        if self.new_cards.len() < 64 {
+            self.new_cards.insert(notice.key());
         }
     }
-    pub fn tick(&mut self, config: &Notifications, healthy: bool) -> usize {
-        let probing = self
-            .probe
-            .as_ref()
-            .is_some_and(|p| p.started.elapsed() < Duration::from_secs(20) && p.read);
-        let active = healthy
-            && config.enabled
-            && (probing || config.hide_native_toasts && self.qualified(config));
-        let new = self
-            .last_new
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+    pub fn rendered(&mut self, notice: &Notice) {
+        if self.new_cards.remove(&notice.key()) {
+            self.last_render = Some(Instant::now());
+        }
+    }
+    pub fn next_check(&self) -> Option<Duration> {
         self.pending
-            .retain(|_, at| at.elapsed() < Duration::from_secs(2));
-        self.hidden
-            .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(8));
-        if !active || !new {
+            .values()
+            .map(|_| Duration::from_millis(10))
+            .chain(self.hidden.values().filter_map(|h| {
+                if !h.verified {
+                    Some(Duration::from_millis(200).saturating_sub(h.checked.elapsed()))
+                } else if !h.delivered {
+                    Some(Duration::from_secs(3).saturating_sub(h.at.elapsed()))
+                } else {
+                    None
+                }
+            }))
+            .min()
+    }
+    fn inspect(
+        &mut self,
+        window: HWND,
+        original: Option<(daozai_cc_core::layout::Rect, u32)>,
+    ) -> bool {
+        let cls = class(window);
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(window, Some(&mut pid));
+        }
+        let process = process_path(pid).unwrap_or_default();
+        let executable = process
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"].contains(&cls.as_str())
+            && !["shellexperiencehost.exe", "shellhost.exe"].contains(&executable.as_str())
+        {
+            return false;
+        }
+        let mut raw = RECT::default();
+        let current = unsafe { GetWindowRect(window, &mut raw) }
+            .ok()
+            .map(|_| rect(raw));
+        let mon = original
+            .map(|(r, _)| unsafe {
+                MonitorFromRect(
+                    &RECT {
+                        left: r.x,
+                        top: r.y,
+                        right: r.right(),
+                        bottom: r.bottom(),
+                    },
+                    MONITOR_DEFAULTTONEAREST,
+                )
+            })
+            .unwrap_or_else(|| desktop::work_area(Some(window)).1);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let monitor = if unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+            rect(mi.rcMonitor)
+        } else {
+            desktop::work_area(Some(window)).0
+        };
+        let mut caption = [0u16; 1024];
+        let length = unsafe { InternalGetWindowText(window, &mut caption) }.max(0) as usize;
+        let title = String::from_utf16_lossy(&caption[..length]);
+        let decision = daozai_cc_core::toast::classify(
+            &cls,
+            &title,
+            &process,
+            original.map(|(r, _)| r).or(current),
+            monitor,
+            original
+                .map(|(_, dpi)| dpi)
+                .unwrap_or_else(|| unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(window) }),
+        );
+        let mut safe_process = process.clone();
+        if let Ok(profile) = super::util::known_folder(&windows::Win32::UI::Shell::FOLDERID_Profile)
+        {
+            let profile = profile.to_string_lossy();
+            if safe_process
+                .to_lowercase()
+                .starts_with(&profile.to_lowercase())
+            {
+                safe_process = safe_process
+                    .get(profile.len()..)
+                    .map(|rest| format!("%USERPROFILE%{rest}"))
+                    .unwrap_or_else(|| "[用户路径已脱敏]".into());
+            }
+        }
+        let row = format!(
+            "candidate hwnd={:x} pid={pid} class={cls} title={} process={} rect={current:?} result={decision:?}",
+            window.0 as usize,
+            daozai_cc_core::toast::safe_title(&title),
+            safe_process
+        );
+        let key = window.0 as isize;
+        if !self
+            .logged
+            .get(&key)
+            .is_some_and(|(old, at)| old == &row && at.elapsed() < Duration::from_secs(1))
+        {
+            self.log.write(&row);
+            let cost = row.len();
+            self.logged.insert(key, (row, Instant::now()), cost);
+        }
+        decision.is_ok()
+    }
+    pub fn candidate(&mut self, window: HWND) -> bool {
+        let matched = self.inspect(window, None);
+        let mut current = RECT::default();
+        let incoming = matched
+            && unsafe { IsWindowVisible(window) }.as_bool()
+            && unsafe { GetWindowRect(window, &mut current) }.is_ok()
+            && current.left.unsigned_abs() < 30000
+            && current.top.unsigned_abs() < 30000;
+        if incoming && self.pending.len() < 32 {
+            self.pending
+                .entry(window.0 as isize)
+                .or_insert(Instant::now());
+        }
+        incoming
+    }
+    fn attempt(&mut self, raw: isize, record: &mut HiddenToast) {
+        let window = hwnd(raw);
+        unsafe {
+            let hidden = ShowWindowAsync(window, SW_HIDE).as_bool();
+            let moved = SetWindowPos(
+                window,
+                None,
+                -32000,
+                -32000,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW | SWP_ASYNCWINDOWPOS,
+            );
+            record.attempts += 1;
+            record.checked = Instant::now();
+            self.log.write(&format!("hide hwnd={raw:x} pid={} attempt={} ShowWindowAsync={hidden} SetWindowPos={moved:?} (排队结果，稍后核实)",record.pid,record.attempts));
+        }
+    }
+    fn rollback_owned(&self, raw: isize, record: &HiddenToast) {
+        unsafe {
+            let window = hwnd(raw);
+            let mut pid = 0;
+            let mut current = RECT::default();
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            // 只撤销本程序留下的确切坐标/隐藏状态；Shell 已重用并自行定位的窗口绝不移动。
+            if pid == record.pid
+                && class(window) == record.class
+                && GetWindowRect(window, &mut current).is_ok()
+                && current.left == -32000
+                && current.top == -32000
+                && !IsWindowVisible(window).as_bool()
+            {
+                let moved = SetWindowPos(
+                    window,
+                    None,
+                    record.original.x,
+                    record.original.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                );
+                let shown = record.at.elapsed() < Duration::from_secs(2)
+                    && ShowWindowAsync(window, SW_SHOWNOACTIVATE).as_bool();
+                self.log.write(&format!("rollback_owned hwnd={raw:x} reason=分类改变，仅撤销本程序状态 SetWindowPos={moved:?} ShowWindowAsync={shown}"));
+            }
+        }
+    }
+    fn restore(&mut self, raw: isize, record: HiddenToast, show: bool) {
+        unsafe {
+            let window = hwnd(raw);
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            if pid != record.pid
+                || !IsWindow(Some(window)).as_bool()
+                || class(window) != record.class
+                || !self.inspect(window, Some((record.original, record.dpi)))
+            {
+                self.rollback_owned(raw, &record);
+                self.log.write(&format!(
+                    "restore skipped hwnd={raw:x} reason=句柄失效/复用/已不是同一 toast"
+                ));
+                return;
+            }
+            let mut current = RECT::default();
+            if GetWindowRect(window, &mut current).is_err() {
+                return;
+            }
+            let parked = current.left == -32000 && current.top == -32000;
+            let original = rect(current) == record.original;
+            let positioned = if parked {
+                SetWindowPos(
+                    window,
+                    None,
+                    record.original.x,
+                    record.original.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                )
+            } else {
+                Ok(())
+            };
+            let shown = show
+                && !IsWindowVisible(window).as_bool()
+                && (parked || original)
+                && ShowWindowAsync(window, SW_SHOWNOACTIVATE).as_bool();
+            self.log.write(&format!("restore hwnd={raw:x} pid={pid} SetWindowPos={positioned:?} show_requested={show} ShowWindowAsync={shown}"));
+        }
+    }
+    pub fn tick(&mut self, config: &Notifications, ready: bool) -> usize {
+        let state = format!(
+            "switch={} notifications={} runtime_ready={} disabled={:?} old_fingerprint_gate=ignored legacy_test_record={}",
+            config.hide_native_toasts,
+            config.enabled,
+            ready,
+            self.disabled_reason
+                .as_ref()
+                .or(config.suppression_disabled_reason.as_ref()),
+            config.validated_environment.is_some()
+        );
+        if self.last_state != state {
+            self.log.write(&state);
+            self.last_state = state;
+        }
+        if !ready || !config.enabled || !config.hide_native_toasts || self.disabled_reason.is_some()
+        {
+            self.restore_recent();
             return 0;
         }
-        let mut count = 0;
-        self.pending.retain(|window, _| {
-            let handle = hwnd(*window);
-            if !is_toast(handle) {
-                return false;
+        self.pending
+            .retain(|_, at| at.elapsed() < Duration::from_secs(3));
+        let candidates: Vec<_> = self.pending.drain().map(|(raw, _)| raw).collect();
+        for raw in candidates {
+            let window = hwnd(raw);
+            if let Some(mut record) = self.hidden.remove(&raw) {
+                if record.verified && unsafe { IsWindowVisible(window) }.as_bool() {
+                    if record.at.elapsed() < Duration::from_secs(2) {
+                        record.revivals = record.revivals.saturating_add(1);
+                    } else {
+                        record.revivals = 0;
+                    }
+                    if record.revivals >= 6 {
+                        self.restore(raw, record, true);
+                        self.disable("同一 toast 连续重新显示，兼容隐藏不可靠");
+                        continue;
+                    }
+                    let mut pid = 0;
+                    unsafe {
+                        GetWindowThreadProcessId(window, Some(&mut pid));
+                    }
+                    if pid != record.pid
+                        || !self.inspect(window, Some((record.original, record.dpi)))
+                    {
+                        self.rollback_owned(raw, &record);
+                        self.disable("toast 句柄复用，已停止隐藏");
+                        continue;
+                    }
+                    let mut r = RECT::default();
+                    if unsafe { GetWindowRect(window, &mut r) }.is_ok()
+                        && r.left > -30000
+                        && r.top > -30000
+                    {
+                        record.original = rect(r);
+                        record.dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(window) };
+                    }
+                    record.verified = false;
+                    record.delivered = false;
+                    record.at = Instant::now();
+                    record.attempts = 0;
+                    self.attempt(raw, &mut record);
+                }
+                self.hidden.insert(raw, record);
+                continue;
+            }
+            if self.hidden.len() >= 32 {
+                self.log
+                    .write("hidden capacity reached; native toast left visible");
+                continue;
+            }
+            if !self.inspect(window, None) {
+                continue;
             }
             unsafe {
-                if !IsWindowVisible(handle).as_bool() {
-                    if self.hidden.contains_key(window) {
-                        count += 1;
-                        return false;
-                    }
-                    return true;
-                }
+                let mut r = RECT::default();
                 let mut pid = 0;
-                GetWindowThreadProcessId(handle, Some(&mut pid));
-                if ShowWindowAsync(handle, SW_HIDE).as_bool() {
-                    // ShowWindowAsync 返回仅表示请求已排队；下次 tick 验证真正隐藏后再计为通过。
-                    if self.hidden.len() < 32 {
-                        self.hidden.entry(*window).or_insert((pid, Instant::now()));
+                GetWindowThreadProcessId(window, Some(&mut pid));
+                if GetWindowRect(window, &mut r).is_err() || !IsWindowVisible(window).as_bool() {
+                    continue;
+                }
+                if r.left.unsigned_abs() >= 30000 || r.top.unsigned_abs() >= 30000 {
+                    self.log.write(&format!(
+                        "defer hwnd={raw:x} reason=宿主仍停在预加载屏外，等入场事件"
+                    ));
+                    continue;
+                }
+                let mut record = HiddenToast {
+                    pid,
+                    class: class(window),
+                    original: rect(r),
+                    dpi: windows::Win32::UI::HiDpi::GetDpiForWindow(window),
+                    revivals: 0,
+                    at: Instant::now(),
+                    checked: Instant::now(),
+                    attempts: 0,
+                    verified: false,
+                    delivered: false,
+                };
+                self.attempt(raw, &mut record);
+                self.hidden.insert(raw, record);
+            }
+        }
+        let keys: Vec<_> = self.hidden.keys().copied().collect();
+        let mut verified = 0;
+        for raw in keys {
+            let Some(mut record) = self.hidden.remove(&raw) else {
+                continue;
+            };
+            let window = hwnd(raw);
+            let mut pid = 0;
+            unsafe {
+                GetWindowThreadProcessId(window, Some(&mut pid));
+            }
+            if pid != record.pid || !unsafe { IsWindow(Some(window)) }.as_bool() {
+                self.log
+                    .write(&format!("expired hwnd={raw:x} reason=已销毁/复用"));
+                continue;
+            }
+            if !self.inspect(window, Some((record.original, record.dpi))) {
+                self.rollback_owned(raw, &record);
+                self.disable("隐藏目标改变为其它 Shell 窗口，已停止以避免误伤");
+                continue;
+            }
+            if self.last_render.is_some_and(|at| at >= record.at) {
+                record.delivered = true;
+            }
+            if !record.delivered && record.at.elapsed() >= Duration::from_secs(3) {
+                self.restore(raw, record, true);
+                self.disable("隐藏后 3 秒内没有绘制自定义通知，已恢复原生横幅");
+                continue;
+            }
+            if record.at.elapsed() >= Duration::from_secs(8) {
+                self.restore(raw, record, false);
+                continue;
+            }
+            if !record.verified && record.checked.elapsed() >= Duration::from_millis(200) {
+                if !unsafe { IsWindowVisible(window) }.as_bool() {
+                    record.verified = true;
+                    self.failures = 0;
+                    verified += 1;
+                    self.log
+                        .write(&format!("verified hwnd={raw:x} actual_visible=false"));
+                } else if record.attempts < 3 {
+                    self.attempt(raw, &mut record);
+                } else {
+                    self.failures = self.failures.saturating_add(1);
+                    self.log.write(&format!(
+                        "failed hwnd={raw:x} reason=三次请求后仍可见 failures={}",
+                        self.failures
+                    ));
+                    self.restore(raw, record, true);
+                    if self.failures >= 3 {
+                        self.disable("连续三个 toast 隐藏失败，保留原生横幅");
                     }
-                    return true;
+                    continue;
                 }
             }
-            true
-        });
-        if let Some(probe) = &mut self.probe {
-            probe.hidden += count;
+            self.hidden.insert(raw, record);
         }
-        count
+        if let Some(probe) = &mut self.probe {
+            probe.hidden += verified;
+        }
+        verified
     }
     pub fn restore_recent(&mut self) {
-        for (window, (pid, at)) in self.hidden.drain() {
-            unsafe {
-                let handle = hwnd(window);
-                let mut actual = 0;
-                GetWindowThreadProcessId(handle, Some(&mut actual));
-                // 只恢复最近仍有效的横幅，避免重放已过期或已被复用的 Shell 窗口。
-                if at.elapsed() < Duration::from_secs(2) && actual == pid && is_toast(handle) {
-                    let _ = ShowWindowAsync(handle, SW_SHOWNOACTIVATE);
-                }
-            }
+        let records: Vec<_> = self.hidden.drain().collect();
+        for (raw, record) in records {
+            let show = record.at.elapsed() < Duration::from_secs(2);
+            self.restore(raw, record, show);
         }
         self.pending.clear();
     }
@@ -672,56 +1060,6 @@ impl Suppressor {
 impl Drop for Suppressor {
     fn drop(&mut self) {
         self.restore_recent();
-    }
-}
-
-fn is_toast(window: HWND) -> bool {
-    let cls = class(window);
-    if !["Windows.UI.Core.CoreWindow", "XamlExplorerHostIslandWindow"].contains(&cls.as_str()) {
-        return false;
-    }
-    // 绝不按 Notification 模糊匹配，不使用位置/尺寸作为识别的唯一条件。
-    if !["新通知", "New notification"].contains(&title(window).as_str()) {
-        return false;
-    }
-    unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(window, Some(&mut pid));
-        let Some(path) = process_path(pid).map(|p| p.to_ascii_lowercase()) else {
-            return false;
-        };
-        let mut buffer = [0u16; 32768];
-        let len = GetWindowsDirectoryW(Some(&mut buffer));
-        if len == 0 || len as usize >= buffer.len() {
-            return false;
-        }
-        let root = String::from_utf16_lossy(&buffer[..len as usize]).to_ascii_lowercase();
-        let trusted = (path.starts_with(&format!("{root}\\systemapps\\"))
-            || path.starts_with(&format!("{root}\\system32\\")))
-            && ["\\shellexperiencehost.exe", "\\shellhost.exe"]
-                .iter()
-                .any(|name| path.ends_with(name));
-        if !trusted {
-            return false;
-        }
-        let Some(r) = desktop::window_rect(window) else {
-            return false;
-        };
-        let (work, monitor) = desktop::work_area(Some(window));
-        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(window).max(96) as f32 / 96.;
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
-            return false;
-        }
-        let width = r.w as f32 / dpi;
-        let height = r.h as f32 / dpi;
-        (220. ..=640.).contains(&width)
-            && (52. ..=420.).contains(&height)
-            && r.x >= work.x + work.w / 2
-            && r.y >= work.y + work.h / 2
     }
 }
 
@@ -743,3 +1081,8 @@ fn is_toast(window: HWND) -> bool {
 // 主要修改内容：优先 WinRT、失败自动使用通知库快照；来源切换重建基线，无身份授权不退出。
 // 修改目的：普通 EXE 无需证书或包身份即可提供通知路径，仍按本机资格抑制 toast。
 // 完成后简述：事件读取限每秒一次、30 秒健康/5 秒缺失兜底，暂停停读取和目录监视，保留有界缓存。
+
+// 编号：5：修改
+// 主要修改内容：移除指纹/卡片/last_new 前置，HWND 立即隐藏并移出屏幕、200ms 核实与失败停用、有界脱敏日志；读取节流 250ms。
+// 修改目的：修复原生横幅漏隐藏及自家通知延迟，严格排除其它 Shell 窗口。
+// 完成后简述：恢复只针对同 PID/类/仍匹配目标；过期仅恢复坐标，日志固定用户数据目录。

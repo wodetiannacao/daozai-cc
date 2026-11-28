@@ -1,12 +1,14 @@
 //! 与操作系统无关的配置、布局、应用排序和通知队列。
 pub mod cache;
 pub mod config;
+pub mod devices;
 pub mod interaction;
 pub mod island;
 pub mod layout;
 pub mod model;
 pub mod notifications;
 pub mod runtime;
+pub mod toast;
 pub mod toast_payload;
 
 // 编号：1：新增
@@ -27,3 +29,8 @@ pub mod toast_payload;
 // 主要修改内容：导出通知库载荷解码模块。
 // 修改目的：在 Linux 验证无身份通知兜底的格式边界。
 // 完成后简述：未引入平台依赖。
+
+// 编号：5：修改
+// 主要修改内容：导出二级页代次及 toast 纯识别规则。
+// 修改目的：五项修复可做跨平台回归。
+// 完成后简述：核心不引入 Windows 依赖。

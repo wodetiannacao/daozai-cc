@@ -28,7 +28,14 @@ impl Store {
     /// 解析失败绝不覆盖原文件；调用方显示错误并允许用户打开修正。
     pub fn load(&self) -> Result<Config, String> {
         match fs::read_to_string(&self.path) {
-            Ok(text) => Config::parse(&text),
+            Ok(text) => {
+                let mut config = Config::parse(&text)?;
+                if config.migrate_auto_hide() {
+                    self.save(&config)?;
+                    self.log("0.1.3 已迁移自动隐藏策略：不再需要测试资格，可在设置关闭");
+                }
+                Ok(config)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let c = Config::default();
                 self.save(&c)?;
@@ -102,6 +109,8 @@ impl Store {
             return Ok(false);
         }
         config.notifications.hide_native_toasts = false;
+        config.notifications.suppression_disabled_reason =
+            Some("上次隐藏会话异常结束；请检查日志后重新启用".into());
         config.notifications.validated_environment = None;
         self.save(config)?;
         fs::remove_file(marker).map_err(|e| e.to_string())?;
@@ -135,3 +144,8 @@ impl Store {
 // 主要修改内容：默认用户数据目录统一为 LocalAppData/DaozaiCC。
 // 修改目的：普通 EXE/Setup 安装使用同一配置，不依赖 MSIX 身份。
 // 完成后简述：保留相对配置解析、原子保存和抑制异常恢复。
+
+// 编号：3：修改
+// 主要修改内容：迁移自动隐藏策略并保存异常会话停用原因。
+// 修改目的：普通/自定义安装盘不影响用户目录配置与恢复。
+// 完成后简述：迁移只执行一次，后续显式关闭不被覆盖。

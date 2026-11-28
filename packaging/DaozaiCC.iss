@@ -1,6 +1,6 @@
 ﻿; Inno Setup 6：普通用户安装，路径全部由编译参数/Windows 常量解析。
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.2"
+  #define MyAppVersion "0.1.3"
 #endif
 #ifndef SourceRoot
   #define SourceRoot "..\dist\payload"
@@ -67,3 +67,5 @@ end;
   主要修改内容：Inno Setup 标准用户安装、开始菜单/可选桌面、默认关闭的 HKCU 自启及卸载。
   修改目的：普通 EXE 无证书交付，不采用自定义 C++ 安装器。
   完成后简述：安装默认 LocalAppData/Programs/DaozaiCC，卸载不触碰任务栏或用户系统通知。 }
+
+{ 编号：2：修改；主要修改内容：默认版本 0.1.3；修改目的：交付五项反馈修复；完成后简述：最低权限、自定义安装路径与卸载行为不变。 }

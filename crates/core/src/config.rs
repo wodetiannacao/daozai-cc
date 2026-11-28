@@ -35,7 +35,10 @@ pub struct Notifications {
     pub duration_seconds: u64,
     pub max_visible: usize,
     pub hide_native_toasts: bool,
-    /// 仅由 Windows 兼容测试保存；系统 build 或语言改变会使资格失效。
+    /// 旧测试指纹仅作辅助记录，不再作为隐藏前提。
+    #[serde(default)]
+    pub auto_hide_policy_version: u32,
+    pub suppression_disabled_reason: Option<String>,
     pub validated_environment: Option<String>,
 }
 
@@ -82,7 +85,9 @@ impl Default for Notifications {
             position: NotificationPosition::TopRight,
             duration_seconds: 5,
             max_visible: 3,
-            hide_native_toasts: false,
+            hide_native_toasts: true,
+            auto_hide_policy_version: 1,
+            suppression_disabled_reason: None,
             validated_environment: None,
         }
     }
@@ -109,7 +114,22 @@ impl Default for Island {
 }
 
 impl Config {
+    /// 0.1.2 没有策略版本：一次性升级旧默认关闭状态，后续尊重用户开关。
+    pub fn migrate_auto_hide(&mut self) -> bool {
+        if self.notifications.auto_hide_policy_version == 0 {
+            self.notifications.auto_hide_policy_version = 1;
+            self.notifications.hide_native_toasts = true;
+            self.notifications.validated_environment = None;
+            self.notifications.suppression_disabled_reason = None;
+            true
+        } else {
+            false
+        }
+    }
     pub fn validate(&self) -> Result<(), String> {
+        if self.notifications.auto_hide_policy_version > 1 {
+            return Err("不支持的通知隐藏策略版本".into());
+        }
         if self.schema_version != 1 {
             return Err("不支持的配置版本；保留原文件，请升级程序".into());
         }
@@ -231,6 +251,16 @@ mod tests {
         );
     }
     #[test]
+    fn old_auto_hide_policy_migrates_once_and_keeps_explicit_off_afterward() {
+        let mut c = Config::parse("[notifications]\nhide_native_toasts = false").unwrap();
+        assert!(c.migrate_auto_hide());
+        assert!(c.notifications.hide_native_toasts);
+        c.notifications.hide_native_toasts = false;
+        let mut saved = Config::parse(&toml::to_string(&c).unwrap()).unwrap();
+        assert!(!saved.migrate_auto_hide());
+        assert!(!saved.notifications.hide_native_toasts);
+    }
+    #[test]
     fn hotkey_rejects_ambiguous_input() {
         assert_eq!(
             Hotkey::parse("Win+Alt+C").unwrap(),
@@ -269,3 +299,8 @@ mod tests {
 // 主要修改内容：增加岛收起尺寸宽高上限（默认 600×56 DIP）的兼容参数及校验。
 // 修改目的：允许不同岛仔版本/主题通过 TOML 调整，避免不可调的展开误判。
 // 完成后简述：旧配置自动使用默认值，现有设置保存保留新字段。
+
+// 编号：3：修改
+// 主要修改内容：自动隐藏默认启用、旧策略一次性迁移及停用原因持久化，指纹只留辅助记录。
+// 修改目的：不再要求先完成手工测试，后续尊重用户关闭。
+// 完成后简述：旧 compact_max 字段保留解析但不控制展开行为。

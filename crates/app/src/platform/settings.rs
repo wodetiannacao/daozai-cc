@@ -19,6 +19,7 @@ pub const OPEN_CONFIG: u16 = 206;
 pub const QUIT: u16 = 207;
 pub const RELOAD: u16 = 208;
 pub const TEST: u16 = 209;
+pub const OPEN_TOAST_LOG: u16 = 210;
 pub const CANDIDATE: u16 = 112;
 const COUNT: u16 = 100;
 const ENABLED: u16 = 101;
@@ -89,7 +90,7 @@ impl Settings {
                     LPARAM(wide(item).as_ptr() as isize),
                 );
             }
-            result.label(402, "停留秒数（3～30）", 20, 80, 280, 22)?;
+            result.label(402, "通知显示时长（秒，3～30）", 20, 80, 280, 22)?;
             result.edit(
                 DURATION,
                 &config.notifications.duration_seconds.to_string(),
@@ -109,7 +110,7 @@ impl Settings {
             result.check(CORNER, "启用屏幕右上角热区", 320, 146, 280)?;
             result.check(
                 SUPPRESS,
-                "隐藏原生 toast（需本机兼容验证；可能闪现）",
+                "自动隐藏 Windows 通知横幅（失败会自动停用）",
                 20,
                 180,
                 590,
@@ -118,11 +119,11 @@ impl Settings {
             result.button(RADIO_ACCESS, "无线电授权", 170, 218, 140)?;
             result.button(TEST, "发送测试通知", 320, 218, 140)?;
             result.button(PROBE, "开始抑制测试", 20, 258, 140)?;
-            result.button(QUALIFY, "确认测试通过", 170, 258, 140)?;
+            result.button(QUALIFY, "记录测试结果", 170, 258, 140)?;
             result.button(OPEN_CONFIG, "打开 TOML", 320, 258, 140)?;
             result.label(404, "全局热键（如 Win+Alt+C）", 20, 304, 280, 22)?;
             result.edit(HOTKEY, &config.hotkey, 20, 330, 280)?;
-            result.label(405, "热区驻留毫秒（100～3000）", 320, 304, 280, 22)?;
+            result.label(405, "右上角等待（毫秒，1000=1秒）", 320, 304, 280, 22)?;
             result.edit(
                 DWELL,
                 &config.hot_corner.dwell_ms.to_string(),
@@ -140,11 +141,25 @@ impl Settings {
             result.edit(X, &config.island.offset_x.to_string(), 20, 530, 170)?;
             result.label(410, "垂直偏移 DIP", 220, 504, 170, 22)?;
             result.edit(Y, &config.island.offset_y.to_string(), 220, 530, 170)?;
-            result.label(STATUS, "正在读取系统状态…", 20, 572, 580, 70)?;
-            result.button(SAVE, "保存并应用", 20, 654, 140)?;
-            result.button(RELOAD, "重新载入配置", 170, 654, 140)?;
-            result.button(QUIT, "退出程序", 460, 654, 140)?;
-            result.populate(config, false);
+            result.label(STATUS, "正在读取系统状态…", 20, 572, 580, 140)?;
+            result.button(SAVE, "保存并应用", 20, 724, 140)?;
+            result.button(RELOAD, "重新载入配置", 170, 724, 140)?;
+            result.button(QUIT, "退出程序", 460, 724, 140)?;
+            result.button(OPEN_TOAST_LOG, "打开隐藏日志", 470, 258, 140)?;
+            for control in result.controls.values_mut() {
+                if control.rect.1 >= 146 {
+                    control.rect.1 += 32;
+                }
+            }
+            result.label(
+                411,
+                "通知到时自动消失；鼠标放在卡片上会暂停计时。",
+                20,
+                136,
+                580,
+                22,
+            )?;
+            result.populate(config, true);
             let (work, _) = super::desktop::work_area(Some(hwnd));
             let width = daozai_cc_core::layout::px(650., dpi).min(work.w);
             let height = daozai_cc_core::layout::px(750., dpi).min(work.h);
@@ -247,7 +262,7 @@ impl Settings {
             );
         }
     }
-    pub fn populate(&self, config: &Config, qualified: bool) {
+    pub fn populate(&self, config: &Config, _qualified: bool) {
         unsafe {
             for (id, text) in [
                 (COUNT, config.apps.visible_count.to_string()),
@@ -264,13 +279,10 @@ impl Settings {
             }
             self.set_check(ENABLED, config.notifications.enabled);
             self.set_check(CORNER, config.hot_corner.enabled);
-            self.set_check(
-                SUPPRESS,
-                config.notifications.hide_native_toasts && qualified,
-            );
+            self.set_check(SUPPRESS, config.notifications.hide_native_toasts);
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
                 self.control(SUPPRESS),
-                qualified,
+                true,
             );
             send(
                 self.control(POSITION),
@@ -291,6 +303,9 @@ impl Settings {
             .map_err(|_| "图标个数不是整数")?;
         c.notifications.enabled = self.checked(ENABLED);
         c.notifications.hide_native_toasts = self.checked(SUPPRESS);
+        if c.notifications.hide_native_toasts {
+            c.notifications.suppression_disabled_reason = None;
+        }
         c.notifications.duration_seconds = title(self.control(DURATION))
             .parse()
             .map_err(|_| "通知秒数不是整数")?;
@@ -394,7 +409,7 @@ impl Settings {
             );
             let mut client = RECT::default();
             GetClientRect(self.hwnd, &mut client)?;
-            let max_scroll = (scale(710) - client.bottom).max(0);
+            let max_scroll = (scale(812) - client.bottom).max(0);
             self.scroll = self.scroll.clamp(0, max_scroll);
             SetScrollInfo(
                 self.hwnd,
@@ -403,7 +418,7 @@ impl Settings {
                     cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
                     fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
                     nMin: 0,
-                    nMax: scale(710),
+                    nMax: scale(812),
                     nPage: client.bottom.max(1) as u32,
                     nPos: self.scroll,
                     ..Default::default()
@@ -473,3 +488,8 @@ impl Drop for Settings {
 // 主要修改内容：通知入口改为路径/授权说明，普通 EXE 自动走快照兜底。
 // 修改目的：避免界面暗示必须安装 MSIX 或获得包权限。
 // 完成后简述：已有配置和兼容测试保持。
+
+// 编号：3：修改
+// 主要修改内容：隐藏开关不再由测试资格锁定；通知时长/右上角等待改直白中文，增加日志入口和完整路径状态空间。
+// 修改目的：日常配置可理解、可直接开关和排障。
+// 完成后简述：3～30 秒默认 5、悬停暂停保持，支持滚动和 DPI。

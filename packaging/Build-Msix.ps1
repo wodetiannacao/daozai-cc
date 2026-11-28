@@ -1,7 +1,7 @@
 # 旧版可选路径，不是默认交付；推荐 Build-Setup.ps1。
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version = '0.1.2.0',
+    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')][string]$Version = '0.1.3.0',
     [string]$Publisher = 'CN=DaozaiCC Development',
     [switch]$SignTest,
     [string]$CertificatePath,
@@ -101,3 +101,8 @@ try {
 # 主要修改内容：MSIX 降为遗留可选路径，默认交付转至 Build-Setup.ps1，版本同步。
 # 修改目的：保留旧包调试能力，不要求普通 EXE 用户安装证书。
 # 完成后简述：CI 不再调用此脚本。
+
+# 编号：4：修改
+# 主要修改内容：版本同步 0.1.3。
+# 修改目的：交付本机五项反馈修复。
+# 完成后简述：安装器及工作区版本一致。

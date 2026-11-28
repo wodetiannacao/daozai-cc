@@ -2,7 +2,7 @@
 
 本程序的 Win32 窗口过滤、图标回退、WLAN/Radio、WMI/DDC、Core Audio、SMTC、通知基线和独立浮窗调用顺序，第一轮参考了 MacDock 中用户允许的模块，并以 Rust 重新组织实现。
 
-参考模块：`ControlCenterWindow.*`、`SystemControl.*`、`SystemAudio.*`、`MediaSession.*`、`WindowTracker.*`、`IconExtractor.*`、`IconCache.*`、`NotificationFeed.*`、`NotificationCenterWindow.*`、`HotkeyManager.*`。没有整文件拷贝；未读取或移植 TaskbarController。第一轮未采用通知数据库兜底；0.1.2 按新授权增加只读快照。未采用窗口移出屏幕、Gamma 调色、歌词服务或系统任务栏控制。
+参考模块：`ControlCenterWindow.*`、`SystemControl.*`、`SystemAudio.*`、`MediaSession.*`、`WindowTracker.*`、`IconExtractor.*`、`IconCache.*`、`NotificationFeed.*`、`NotificationCenterWindow.*`、`HotkeyManager.*`。没有整文件拷贝；未读取或移植 TaskbarController。第一轮未采用通知数据库兜底；0.1.2 按新授权增加只读快照。此前未采用窗口移出屏幕；0.1.3 仅按本轮授权移动已识别的原生 toast HWND，详见下文。未采用 Gamma 调色、歌词服务或系统任务栏控制。
 
 MacDock：MIT，Copyright (c) 2026 爱运动的Cc。完整许可见 [MacDock-LICENSE.txt](MacDock-LICENSE.txt)，随源码和安装包分发。此说明也覆盖参考实现中有实质借鉴的调用结构，不因语言改写而遗漏声明。
 
@@ -44,3 +44,18 @@ Cargo 依赖以 `Cargo.lock` 为准；发布包的依赖许可清单由打包流
 本轮仍未读取或移植 TaskbarController，也未采用 Gamma。MIT 版权和许可随 Setup、便携包、源码和 CI artifact 分发；系统 winsqlite3/Windows XML DLL 使用操作系统自带版本，不将这些 DLL 打包分发。
 
 <!-- 编号：3：修改；主要修改内容：列出本轮实际读取的安装器/发布和通知源码及适配边界；修改目的：更新 MIT 来源义务；完成后简述：保留完整原许可，不整段搬运 C++。 -->
+
+## 0.1.3 五项修复的实际参考
+
+仍为 MacDock v3.2.0 / 81bf134、MIT、Copyright (c) 2026 爱运动的Cc；原 MacDock-LICENSE.txt 保持并随包分发。
+
+| 文件 | 本轮借鉴/适配 |
+|---|---|
+| `src/shell/NotificationFeed.cpp`、`.h` | IsWindowsNativeToastPopup、HideNativeToastHwnd、WinEvent 过滤/复用；本项目以实际 EXE 文件名核对，标题与几何分支适配，增加同 PID/类/原 DPI 恢复、有限核实/事后卡片健康、失败停用及脱敏有界日志 |
+| `src/ui/ControlCenterWindow.cpp`、`.h` | Wi-Fi/蓝牙/声音 chevron、主区与箭头分开的命中、返回/刷新/列表圆角和行距；适配现有 Rust Surface，同页显示，不移植密码输入或其它功能 |
+| `src/shell/SystemControl.cpp`、`.h` | WLAN 网络/profile/连接/断开与经典蓝牙记忆设备枚举（不 inquiry）；本项目不写密码 profile，蓝牙连接/断开委托系统设置 |
+| `src/shell/SystemAudio.cpp`、`.h` | Core Audio 默认端点/音量接口风格；本项目自行补充播放设备枚举及 IPolicyConfig 兼容切换，并提供失败设置回退 |
+
+没有整段搬运 C++、没有读取或移植 TaskbarController。移动仅针对已识别的原生 toast HWND（本轮明确授权），不操作其它 Shell 窗口/任务栏；通知库继续只读快照，不改源库，不使用 Gamma。
+
+<!-- 编号：4：修改；主要修改内容：补充本轮实际参考的通知识别、二级面板与硬件文件及 Rust 适配边界；修改目的：履行 MIT 来源与许可义务；完成后简述：完整许可原文保留，不移植无关模块。 -->

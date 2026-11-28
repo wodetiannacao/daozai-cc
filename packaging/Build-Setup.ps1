@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.2',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.3',
     [string]$IsccPath
 )
 $ErrorActionPreference = 'Stop'
@@ -75,3 +75,8 @@ try {
 # 主要修改内容：构建带资源普通 EXE、收集许可证、调用 Inno Setup、输出 Setup/便携 ZIP/EXE/SHA256。
 # 修改目的：标准无管理员、无证书交付，替代默认 MSIX 构建。
 # 完成后简述：仅清理自建暂存目录，不安装、不推送、不修改远程或计费。
+
+# 编号：4：修改
+# 主要修改内容：版本同步 0.1.3。
+# 修改目的：交付本机五项反馈修复。
+# 完成后简述：安装器及工作区版本一致。
